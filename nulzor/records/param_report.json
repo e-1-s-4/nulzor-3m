@@ -1,0 +1,23 @@
+{
+  "shipped_params": 2995326,
+  "param_budget_limit": 3000000,
+  "training_only_params_at_export": 0,
+  "mtp2_training_only_params": 20736,
+  "spab_training_only_buckets": 4000000,
+  "breakdown": {
+    "emb": 589824,
+    "gdn2": 1006560,
+    "gqa": 152256,
+    "swiglu": 1216512,
+    "rmsnorm": 2448,
+    "attn_res": 4896,
+    "unet": 288,
+    "smear": 144,
+    "bigram": 18688,
+    "vres": 8,
+    "qkgain": 6,
+    "x0": 16,
+    "abacus": 2816,
+    "cope": 864
+  }
+}

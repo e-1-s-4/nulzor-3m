@@ -1,0 +1,83 @@
+{
+  "project": "Nulzor-3M",
+  "version": "1.0.0",
+  "license_mode": "full",
+  "weights_license": "CC-BY-NC-SA-4.0",
+  "preset": "colab",
+  "token_budget": 3000000000,
+  "shipped_params_exact": 2995326,
+  "environment_note": "Built and statically audited in sandbox (no GPU/PyTorch). GPU/T4 execution runs via colab_run.ipynb.",
+  "human_gates": {
+    "H1": {
+      "status": "resolved_in_audit",
+      "note": "All 19 datasets HTTP 200, N(x,k) verified from Open_SLM_Leaderboard, gdn_decay_bias remains False (2,995,326 exact)."
+    },
+    "H2": {
+      "status": "pending_m5_t4",
+      "note": "Awaits measured Colab T4 steady-state tok/s in M5 feasibility_report.json."
+    },
+    "H3": {
+      "status": "pending_confirmation",
+      "selected_mode": "full",
+      "note": "Default LICENSE_MODE=full (CC BY-NC-SA 4.0 weights) matches MegaScience + Wikipedia; switchable to clean (Apache-2.0) before M1 sharding."
+    },
+    "H4": {
+      "status": "pending_m7",
+      "note": "Private HF upload first; flip to public only after explicit approval."
+    }
+  },
+  "milestones": {
+    "M0": {
+      "name": "Env, refs, spec audit",
+      "status": "completed_static",
+      "verification": "Implemented & static-verified (live HF/GitHub APIs + exact param math); T4 CUDA check pending Colab."
+    },
+    "M1": {
+      "name": "Tokenizer and data",
+      "status": "implemented_pending_run",
+      "verification": "Implemented (tokenizer, pipeline, decontam, SPAB); awaiting Colab execution for full shards & Tests 8-9."
+    },
+    "M2": {
+      "name": "Core architecture",
+      "status": "implemented",
+      "verification": "Implemented (all modules, sequential + chunked GDN-2, GQA+CoPE+XSA, AttnRes, NulzorForCausalLM + full KV/state cache)."
+    },
+    "M3": {
+      "name": "Architecture verification",
+      "status": "implemented_pending_torch",
+      "verification": "Tests 1-5, 11, 13, 14 implemented in tests/; param_count verified in pure Python/Node; PyTorch execution pending Colab."
+    },
+    "M4": {
+      "name": "Training infrastructure",
+      "status": "implemented_pending_torch",
+      "verification": "Implemented (Muon fp32 Polar-Express, AdamW, GradScaler, 3-phase schedule, MTP-2, SPAB distillation, atomic checkpoints, Tests 6, 7, 10)."
+    },
+    "M5": {
+      "name": "T4 feasibility and 50M smoke run",
+      "status": "pending_t4",
+      "verification": "Colab runner & feasibility benchmarker implemented; awaiting T4 run."
+    },
+    "M6": {
+      "name": "Production training",
+      "status": "pending_m5",
+      "verification": "Awaiting M5 feasibility gate."
+    },
+    "M7": {
+      "name": "Final evaluation and publish",
+      "status": "pending_m6",
+      "verification": "eval/run_eval.py & publish_to_hf.py implemented with license consistency + clean-room pull + secret_scan."
+    },
+    "M8": {
+      "name": "Reproduction and ablation docs",
+      "status": "implemented_templates",
+      "verification": "README generator & ablation matrix implemented; final numbers populated strictly from records/logs."
+    }
+  },
+  "last_checkpoint": {
+    "path": null,
+    "step": 0,
+    "token_offset": 0,
+    "phase": "phase1_stable"
+  },
+  "artifacts": {}
+}

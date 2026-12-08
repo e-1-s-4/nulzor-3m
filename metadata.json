@@ -1,0 +1,8 @@
+{
+  "name": "Nulzor-3M",
+  "description": "Engineering workbench, parameter budget verifier, dataset/license auditor, and Colab T4 repository bundle for Nulzor-3M (<3M SLM).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
