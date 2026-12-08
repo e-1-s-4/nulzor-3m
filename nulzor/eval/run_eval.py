@@ -14,6 +14,8 @@ from typing import Any, Dict, Optional
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 
 def chance_norm(score_pct: float, chance_pct: float) -> float:
     return 100.0 * (score_pct - chance_pct) / (100.0 - chance_pct)
@@ -110,7 +112,14 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
-    model = AutoModelForCausalLM.from_pretrained(str(args.model_dir), trust_remote_code=True, torch_dtype=torch.float32).to(device)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(args.model_dir), trust_remote_code=True, dtype=torch.float32
+        ).to(device)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(args.model_dir), trust_remote_code=True, torch_dtype=torch.float32
+        ).to(device)
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir))
     model.eval()
 
@@ -139,15 +148,43 @@ def main():
             }
 
     am3_summary: Dict[str, Any] = {}
+    am3_pct: Optional[float] = None
     if not args.skip_am3:
         from huggingface_hub import hf_hub_download
 
         bench_script = Path(hf_hub_download("AxiomicLabs/Arithmark-3.0", "bencharithmark-3.py", repo_type="dataset"))
-        cmd = [sys.executable, str(bench_script), "--model", str(args.model_dir)]
+        am3_data = Path(hf_hub_download("AxiomicLabs/Arithmark-3.0", "arithmark-3.jsonl", repo_type="dataset"))
+        am3_res_dir = args.records_dir / "am3_cache"
+        am3_res_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            str(bench_script),
+            "--model",
+            str(args.model_dir),
+            "--data-path",
+            str(am3_data),
+            "--dtype",
+            "float32",
+            "--primary-metric",
+            "acc_norm",
+            "--results-dir",
+            str(am3_res_dir),
+        ]
         if args.limit is not None:
             am3_summary["note"] = "Official bencharithmark-3.py runs full split; invoked with model path."
         proc = subprocess.run(cmd, capture_output=True, text=True)
         am3_summary["returncode"] = proc.returncode
+        model_tag = str(args.model_dir).replace("/", "_")
+        res_file = am3_res_dir / f"{model_tag}_arithmark-3_results.json"
+        if res_file.exists():
+            parsed = json.loads(res_file.read_text())
+            am3_res = parsed.get("results", {}).get("arithmark-3", {})
+            am3_summary["acc"] = am3_res.get("acc")
+            am3_summary["acc_norm"] = am3_res.get("acc_norm")
+            am3_summary["total"] = am3_res.get("total")
+            am3_summary["dataset_sha256"] = parsed.get("dataset", {}).get("sha256")
+            if am3_res.get("acc_norm") is not None:
+                am3_pct = float(am3_res["acc_norm"])
         am3_summary["stdout_tail"] = proc.stdout[-1500:]
         am3_summary["stderr_tail"] = proc.stderr[-800:]
 
@@ -157,7 +194,7 @@ def main():
     arcc_val = (lm_eval_summary.get("arc_challenge", {}).get("acc_norm") or 0) * 100.0 if lm_eval_summary else None
     piqa_val = (lm_eval_summary.get("piqa", {}).get("acc_norm") or 0) * 100.0 if lm_eval_summary else None
 
-    indices = compute_indices(hs_val, arce_val, arcc_val, piqa_val, am3_pct=None)
+    indices = compute_indices(hs_val, arce_val, arcc_val, piqa_val, am3_pct=am3_pct)
     local_probe = run_local_arith_probe(model, tokenizer, device)
     gen_smoke = run_generation_smoke(model, tokenizer, device)
 

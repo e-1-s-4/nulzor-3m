@@ -8,15 +8,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _acc_dtype(t: torch.Tensor) -> torch.dtype:
+    return torch.float64 if t.dtype == torch.float64 else torch.float32
+
+
 def rms_norm_fp32(
     x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6
 ) -> torch.Tensor:
     orig_dtype = x.dtype
-    xf = x.float()
+    acc = _acc_dtype(x)
+    xf = x.to(acc)
     inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     out = xf * inv_rms
     if weight is not None:
-        out = out * weight.float()
+        out = out * weight.to(acc)
     return out.to(orig_dtype)
 
 
@@ -44,10 +49,11 @@ class AttnResPoint(nn.Module):
         if len(snapshots) == 1:
             return snapshots[0]
         V = torch.stack(snapshots, dim=0)  # (S, B, T, D)
-        Vf = V.float()
+        acc = _acc_dtype(V)
+        Vf = V.to(acc)
         inv_rms = torch.rsqrt(Vf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        K = Vf * inv_rms * self.gamma.float()
-        scores = torch.einsum("d,sbtd->sbt", self.w.float(), K)  # (S, B, T)
+        K = Vf * inv_rms * self.gamma.to(acc)
+        scores = torch.einsum("d,sbtd->sbt", self.w.to(acc), K)  # (S, B, T)
         alpha = F.softmax(scores, dim=0).unsqueeze(-1)  # (S, B, T, 1)
         out = (alpha * Vf).sum(dim=0)
         return out.to(snapshots[0].dtype)

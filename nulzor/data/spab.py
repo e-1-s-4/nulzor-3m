@@ -79,16 +79,25 @@ def build_spab_table(
     i_idx = nz_idx % vocab_size
     c_a = unigram_counts[j_idx].astype(np.float64)
     c_b = unigram_counts[i_idx].astype(np.float64)
+    U = float(max(1, int(unigram_counts.sum())))
     N = float(max(1, total_pairs))
 
-    pmi = np.log(((c_ab + add_k) * N) / ((c_a + add_k) * (c_b + add_k)))
+    # Windowed PMI: log( P(j, i) / (P(j) * P(i)) ) with add-k smoothing
+    p_ab = (c_ab + add_k) / (N + add_k)
+    p_a = (c_a + add_k) / (U + add_k)
+    p_b = (c_b + add_k) / (U + add_k)
+    pmi = np.log(p_ab / (p_a * p_b))
     pmi = np.clip(pmi, -clip_val, clip_val)
 
-    # Hash (tok_j, tok_i) -> 4M buckets with deterministic SplitMix-style 64-bit hash
-    # Count-weighted mean over collisions
-    h = ((j_idx.astype(np.uint64) * np.uint64(6364136223846793005)) ^ (i_idx.astype(np.uint64) * np.uint64(1442695040888963407)))
-    h ^= h >> np.uint64(30)
-    buckets = (h % np.uint64(num_buckets)).astype(np.int64)
+    # Exact 63-bit-safe deterministic hash identical in numpy int64 and PyTorch int64:
+    # j, i < 65536 -> (j*2654435761) ^ (i*2246822519) fits in [0, 2^48).
+    # Masking to 31 bits before the second multiply keeps all products < 2^63 (non-negative in signed int64).
+    j_i64 = j_idx.astype(np.int64)
+    i_i64 = i_idx.astype(np.int64)
+    h = (j_i64 * 2654435761) ^ (i_i64 * 2246822519)
+    h = (h ^ (h >> 16)) & 0x7FFFFFFF
+    h = (h * 2654435761) & 0x7FFFFFFFFFFFFFFF
+    buckets = (h % num_buckets).astype(np.int64)
 
     bucket_num = np.zeros(num_buckets, dtype=np.float64)
     bucket_den = np.zeros(num_buckets, dtype=np.float64)
@@ -104,7 +113,7 @@ def build_spab_table(
     active_pairs = int(len(nz_idx))
     collisions = active_pairs - unique_buckets
     stats = {
-        "formula": "PMI = clip(log((c_ab + k) * N / ((c_a + k) * (c_b + k))), -4, 4)",
+        "formula": "PMI = clip(log(((c_ab + k)/(N + k)) / (((c_a + k)/(U + k)) * ((c_b + k)/(U + k)))), -4, 4)",
         "add_k": add_k,
         "min_count": min_count,
         "clip": [-clip_val, clip_val],
@@ -157,9 +166,10 @@ class SPABBiasLookup(torch.nn.Module):
 
         j = tok_all.unsqueeze(1).expand(B, T_q, T_k).long()
         i = tok_q.unsqueeze(2).expand(B, T_q, T_k).long()
-        # Deterministic integer hash matching numpy uint64 construction (signed int64 modulo)
-        h = (j * 6364136223846793005) ^ (i * 1442695040888963407)
-        h = h ^ (h >> 30)
-        idx = torch.remainder(h, self.num_buckets)
+        # Deterministic 63-bit-safe hash matching build_spab_table identically
+        h = (j * 2654435761) ^ (i * 2246822519)
+        h = (h ^ (h >> 16)) & 0x7FFFFFFF
+        h = (h * 2654435761) & 0x7FFFFFFFFFFFFFFF
+        idx = h % self.num_buckets
         bias = self.table[idx].float()
         return bias * in_win.float()

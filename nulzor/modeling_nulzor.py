@@ -9,8 +9,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers as _transformers
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
+
+_TF_MAJOR = int(_transformers.__version__.split(".")[0])
 
 from configuration_nulzor import NulzorConfig
 from modules.abacus import AbacusEmbedding
@@ -40,12 +43,15 @@ def compute_doc_ids_and_continue(
 
     is_bos = input_ids == bos_token_id
     prev_is_eos = torch.zeros_like(is_bos)
+    prev_is_pad = torch.zeros_like(is_bos)
     if prev_last_token is not None:
         prev_is_eos[:, 0] = prev_last_token == eos_token_id
+        prev_is_pad[:, 0] = prev_last_token == pad_token_id
     if T > 1:
         prev_is_eos[:, 1:] = input_ids[:, :-1] == eos_token_id
+        prev_is_pad[:, 1:] = input_ids[:, :-1] == pad_token_id
 
-    is_new_doc = is_bos | prev_is_eos
+    is_new_doc = is_bos | prev_is_eos | (prev_is_pad & (input_ids != pad_token_id))
     if prev_doc_id is None:
         is_new_doc[:, 0] = True
         doc_ids = torch.cumsum(is_new_doc.long(), dim=1) - 1
@@ -91,7 +97,7 @@ class NulzorBlock(nn.Module):
     def __init__(self, config: NulzorConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
-        self.layer_type = config.layer_types[layer_idx]
+        self.layer_type = config.block_types[layer_idx]
         d = config.hidden_size
 
         self.norm_mix = RMSNorm(d, eps=config.rms_norm_eps)
@@ -131,7 +137,11 @@ class NulzorPreTrainedModel(PreTrainedModel):
     config_class = NulzorConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = False
-    _tied_weights_keys = ["lm_head.weight"]
+    _tied_weights_keys = (
+        {"lm_head.weight": "model.embed_tokens.weight"}
+        if _TF_MAJOR >= 5
+        else ["lm_head.weight"]
+    )
 
 
 class NulzorModel(nn.Module):
@@ -188,13 +198,19 @@ class NulzorModel(nn.Module):
         else:
             self.register_parameter("v_lambdas", None)
 
-        # Mapping from GDN2 layer idx to v_lambdas index (0..5), GQA layer 3 -> 6, layer 7 -> 7
+        # Mapping from GDN2 layer idx to v_lambdas index (0..n_gdn-1), GQA layers to n_gdn..L-1
         self._gdn_v_idx = {}
+        self._gqa_v_idx = {}
+        n_gdn = sum(1 for lt in config.block_types if lt == "gdn2")
         gdn_counter = 0
-        for i, lt in enumerate(config.layer_types):
+        gqa_counter = n_gdn
+        for i, lt in enumerate(config.block_types):
             if lt == "gdn2":
                 self._gdn_v_idx[i] = gdn_counter
                 gdn_counter += 1
+            else:
+                self._gqa_v_idx[i] = gqa_counter
+                gqa_counter += 1
 
     def forward(
         self,
@@ -272,11 +288,12 @@ class NulzorModel(nn.Module):
                     elif v0 is not None:
                         vres_add = self.v_lambdas[idx].to(h_mix.dtype) * v0
                 else:
-                    if l == 3 and v0 is not None:
+                    gqa_idx = self._gqa_v_idx[l]
+                    if v3 is None and v0 is not None:
                         v0_mean = v0.view(B, T, self.config.gdn_num_heads, self.config.gdn_head_dim).mean(dim=-2)
-                        vres_add = self.v_lambdas[6].to(h_mix.dtype) * v0_mean
-                    elif l == 7 and v3 is not None:
-                        vres_add = self.v_lambdas[7].to(h_mix.dtype) * v3
+                        vres_add = self.v_lambdas[gqa_idx].to(h_mix.dtype) * v0_mean
+                    elif v3 is not None:
+                        vres_add = self.v_lambdas[gqa_idx].to(h_mix.dtype) * v3
 
             normed_mix = block.norm_mix(h_mix)
             if block.layer_type == "gdn2":
@@ -295,7 +312,7 @@ class NulzorModel(nn.Module):
                     spab_bias_fn=spab_bias_fn,
                     input_ids=input_ids,
                 )
-                if l == 3:
+                if v3 is None:
                     v3 = v_raw
 
             new_mixer_states.append(next_m_state if use_cache else None)
@@ -361,6 +378,8 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
         self.post_init()
         self._apply_depth_scaling()
         self.tie_weights()
+        if getattr(self, "generation_config", None) is not None and hasattr(self.generation_config, "use_mtp"):
+            self.generation_config.use_mtp = False
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -374,7 +393,8 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings):
         self.lm_head = new_embeddings
 
-    def tie_weights(self):
+    def tie_weights(self, *args, **kwargs):
+        super().tie_weights(*args, **kwargs)
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
 
@@ -408,6 +428,8 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
         self.spab_table = None
         self.config.use_mtp = False
         self.config.use_spab = False
+        if getattr(self, "generation_config", None) is not None and hasattr(self.generation_config, "use_mtp"):
+            self.generation_config.use_mtp = False
         for block in self.model.layers:
             if hasattr(block.mixer, "spab_scale"):
                 block.mixer.spab_scale = None
@@ -440,7 +462,7 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
         return_dict: Optional[bool] = True,
         **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
-        use_cache = self.config.use_cache if use_cache is None else use_cache
+        use_cache = getattr(self.config, "use_cache", True) if use_cache is None else use_cache
         spab_fn = self.spab_table if self.config.use_spab else None
 
         h_final, next_cache, resolved_doc_ids = self.model(
@@ -521,6 +543,10 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
             past_key_values=next_cache,
         )
 
+    @classmethod
+    def _supports_default_dynamic_cache(cls) -> bool:
+        return False
+
     def prepare_inputs_for_generation(
         self,
         input_ids: torch.LongTensor,
@@ -528,11 +554,31 @@ class NulzorForCausalLM(NulzorPreTrainedModel, GenerationMixin):
         attention_mask: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        if past_key_values is not None:
+        cache = past_key_values if past_key_values is not None else kwargs.get("cache")
+        if cache is not None:
             input_ids = input_ids[:, -1:]
         return {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
+            "past_key_values": cache,
             "use_cache": kwargs.get("use_cache", True),
         }
+
+    def _update_model_kwargs_for_generation(
+        self,
+        outputs,
+        model_kwargs: Dict[str, Any],
+        is_encoder_decoder: bool = False,
+        num_new_tokens: int = 1,
+    ) -> Dict[str, Any]:
+        model_kwargs = super()._update_model_kwargs_for_generation(
+            outputs, model_kwargs, is_encoder_decoder=is_encoder_decoder, num_new_tokens=num_new_tokens
+        )
+        pkv = getattr(outputs, "past_key_values", None)
+        if pkv is not None:
+            model_kwargs["past_key_values"] = pkv
+            model_kwargs["cache"] = pkv
+        return model_kwargs
+
+
+NulzorForCausalLM.register_for_auto_class("AutoModelForCausalLM")

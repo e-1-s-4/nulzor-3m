@@ -28,6 +28,24 @@ from data.spab import SPABBiasLookup
 from modeling_nulzor import NulzorForCausalLM, compute_doc_ids_and_continue
 from modules.muon import Muon
 from modules.schedule import PhaseSchedule, get_phase_and_lr
+from publish_to_hf import export_shipped_model
+
+
+def resolve_digit_token_ids(tokenizer_dir: Optional[Path]) -> Optional[List[int]]:
+    if tokenizer_dir is None:
+        return None
+    meta_path = tokenizer_dir / "nulzor_tokenizer_meta.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if "digit_token_ids" in meta:
+            return [int(x) for x in meta["digit_token_ids"]]
+    tok_json = tokenizer_dir / "tokenizer.json"
+    if tok_json.exists():
+        from transformers import AutoTokenizer
+        from tokenizer.digit_helper import extract_digit_token_ids
+
+        return extract_digit_token_ids(AutoTokenizer.from_pretrained(str(tokenizer_dir)))
+    return None
 
 
 def set_deterministic(seed: int) -> None:
@@ -344,8 +362,11 @@ def train(args) -> None:
         total_steps, warmup_max=args.warmup_max, min_lr_frac=args.min_lr_frac
     )
 
+    tok_dir = Path(args.tokenizer_dir) if args.tokenizer_dir else None
+    digit_ids = resolve_digit_token_ids(tok_dir)
     cfg = NulzorConfig(
         gdn_chunk_size=args.gdn_chunk,
+        digit_token_ids=digit_ids,
         use_mtp=True,
         mtp_weight=args.mtp_weight,
         use_spab=(args.spab_table is not None and Path(args.spab_table).exists()),
@@ -460,7 +481,18 @@ def train(args) -> None:
 
         # Phase 3 initialization (freeze Phase-2 endpoint as SPAB-enabled teacher)
         if phase == "phase3_distill" and teacher_model is None:
-            teacher_model = copy.deepcopy(model).eval()
+            p2_ckpt_path = ckpt_dir / "phase_p2_end.pt"
+            if p2_ckpt_path.exists():
+                p2_ck = torch.load(p2_ckpt_path, map_location=device, weights_only=False)
+                teacher_cfg = NulzorConfig(**p2_ck["config"])
+                teacher_model = NulzorForCausalLM(teacher_cfg).to(device)
+                teacher_model.load_state_dict(p2_ck["model"])
+                if teacher_cfg.use_spab and args.spab_table is not None and Path(args.spab_table).exists():
+                    spab_tbl_t = torch.load(args.spab_table, map_location=device, weights_only=True)
+                    teacher_model.attach_spab(SPABBiasLookup(spab_tbl_t, window=teacher_cfg.spab_window).to(device))
+                teacher_model.eval()
+            else:
+                teacher_model = copy.deepcopy(model).eval()
             for p in teacher_model.parameters():
                 p.requires_grad_(False)
             # Student disables SPAB & MTP-2 (INV-01/Sec 10)
@@ -551,11 +583,13 @@ def train(args) -> None:
 
     # Export clean raw Phase-3 endpoint (INV-01 / INV-02: no EMA/SWA/merge)
     export_dir = Path(args.export_dir)
-    export_dir.mkdir(parents=True, exist_ok=True)
-    model.detach_training_modules()
-    assert model.count_shipped_params() == (2_996_190 if cfg.gdn_decay_bias else 2_995_326)
-    model.save_pretrained(export_dir, safe_serialization=True)
-    print(f"Exported raw Phase-3 endpoint cleanly to {export_dir} (shipped params={model.count_shipped_params()}).")
+    shipped = export_shipped_model(
+        model,
+        export_dir=export_dir,
+        repo_root=Path(__file__).resolve().parent,
+        tokenizer_dir=tok_dir,
+    )
+    print(f"Exported raw Phase-3 endpoint cleanly to {export_dir} (shipped params={shipped}).")
 
 
 def parse_args():
@@ -578,6 +612,7 @@ def parse_args():
     p.add_argument("--ckpt-every-mins", type=int, default=15)
     p.add_argument("--max-gpu-hours", type=float, default=24.0)
     p.add_argument("--gdn-decay-bias", action="store_true", default=False)
+    p.add_argument("--tokenizer-dir", default="tokenizer")
     p.add_argument("--shard-dir", default="data/shards")
     p.add_argument("--spab-table", default="records/spab_table_fp16.pt")
     p.add_argument("--checkpoint-dir", default="checkpoints")

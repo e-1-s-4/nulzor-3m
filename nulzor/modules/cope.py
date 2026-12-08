@@ -41,11 +41,12 @@ class CoPE(nn.Module):
         Returns (p_t: fp32 (B, T, H), last_pos: fp32 (B, H), last_doc_id: int64 (B,))
         """
         B, T, _ = x.shape
-        c_t = torch.sigmoid(self.w_cope(x).float())  # (B, T, H)
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
+        c_t = torch.sigmoid(self.w_cope(x).to(acc))  # (B, T, H)
 
         if T == 1 and prev_pos is not None and prev_doc_id is not None:
-            same_doc = (doc_ids[:, 0] == prev_doc_id).float().unsqueeze(-1)
-            p_t = (prev_pos * same_doc + c_t[:, 0, :]).unsqueeze(1)
+            same_doc = (doc_ids[:, 0] == prev_doc_id).to(acc).unsqueeze(-1)
+            p_t = (prev_pos.to(acc) * same_doc + c_t[:, 0, :]).unsqueeze(1)
             return p_t, p_t[:, -1, :].detach(), doc_ids[:, -1].detach()
 
         # Vectorized within-doc cumsum:
@@ -61,7 +62,7 @@ class CoPE(nn.Module):
         start_offsets = torch.zeros_like(global_cs)
         if T > 1:
             prev_cs = torch.cat(
-                [torch.zeros((B, 1, self.num_q_heads), device=x.device, dtype=torch.float32), global_cs[:, :-1, :]],
+                [torch.zeros((B, 1, self.num_q_heads), device=x.device, dtype=acc), global_cs[:, :-1, :]],
                 dim=1,
             )
             # At doc start positions, capture prev_cs; propagate forward using cummax on start index
@@ -76,28 +77,27 @@ class CoPE(nn.Module):
 
         p_t = global_cs - start_offsets
         if prev_pos is not None and prev_doc_id is not None:
-            # For tokens still in doc 0 (same as prev_doc_id), add prev_pos
-            same_as_incoming = (doc_ids == prev_doc_id.unsqueeze(1)) & (~is_start[:, :1].expand(B, T))
             # Check doc continuity from position 0
             cont_from_prev = torch.cumprod((doc_ids == prev_doc_id.unsqueeze(1)).long(), dim=1).bool()
-            p_t = p_t + prev_pos.unsqueeze(1) * cont_from_prev.unsqueeze(-1).float()
+            p_t = p_t + prev_pos.to(acc).unsqueeze(1) * cont_from_prev.unsqueeze(-1).to(acc)
 
         return p_t, p_t[:, -1, :].detach(), doc_ids[:, -1].detach()
 
     def apply_partial_rope(self, tensor: torch.Tensor, p_t: torch.Tensor) -> torch.Tensor:
         """
         tensor: (B, H, T, D_head)
-        p_t: (B, T, H) in fp32
+        p_t: (B, T, H) in fp32 (or fp64 during gradcheck)
         Applies rotary embedding to dims [0:rope_dim] using fractional positions p_t.
         """
         orig_dtype = tensor.dtype
+        acc = torch.float64 if tensor.dtype == torch.float64 else torch.float32
         r = self.rope_dim
-        x_rot = tensor[..., :r].float()
+        x_rot = tensor[..., :r].to(acc)
         x_pass = tensor[..., r:]
 
         # freqs: (B, H, T, r//2)
-        pos = p_t.permute(0, 2, 1).unsqueeze(-1).float()  # (B, H, T, 1)
-        freqs = pos * self.inv_freq.float().view(1, 1, 1, -1)
+        pos = p_t.permute(0, 2, 1).unsqueeze(-1).to(acc)  # (B, H, T, 1)
+        freqs = pos * self.inv_freq.to(acc).view(1, 1, 1, -1)
         cos = torch.cos(freqs)
         sin = torch.sin(freqs)
 

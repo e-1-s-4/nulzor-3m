@@ -35,6 +35,7 @@ class NulzorConfig(PretrainedConfig):
         eos_token_id: int = 1,
         bos_token_id: int = 2,
         tie_word_embeddings: bool = True,
+        block_types: Optional[List[str]] = None,
         layer_types: Optional[List[str]] = None,
         digit_token_ids: Optional[List[int]] = None,
         # Auxiliary module toggles (ablation-ready per Sec 3.7)
@@ -67,6 +68,7 @@ class NulzorConfig(PretrainedConfig):
         spab_window: int = 32,
         # Execution flags
         gdn_use_chunked: bool = True,
+        use_cache: bool = True,
         initializer_range: float = 0.02,
         **kwargs,
     ):
@@ -75,6 +77,7 @@ class NulzorConfig(PretrainedConfig):
             eos_token_id=eos_token_id,
             bos_token_id=bos_token_id,
             tie_word_embeddings=tie_word_embeddings,
+            use_cache=use_cache,
             **kwargs,
         )
         self.vocab_size = int(vocab_size)
@@ -93,9 +96,10 @@ class NulzorConfig(PretrainedConfig):
         self.rope_theta = float(rope_theta)
         self.logit_softcap = float(logit_softcap)
         self.rms_norm_eps = float(rms_norm_eps)
-        self.layer_types = (
-            list(layer_types)
-            if layer_types is not None
+        resolved_blocks = block_types if block_types is not None else layer_types
+        self.block_types = (
+            list(resolved_blocks)
+            if resolved_blocks is not None
             else (["gdn2", "gdn2", "gdn2", "gqa"] * 2 if use_gdn2 else ["gqa"] * num_hidden_layers)
         )
         self.digit_token_ids = (
@@ -133,15 +137,15 @@ class NulzorConfig(PretrainedConfig):
         self.gdn_use_chunked = bool(gdn_use_chunked)
         self.initializer_range = float(initializer_range)
 
-        if len(self.layer_types) != self.num_hidden_layers:
+        if len(self.block_types) != self.num_hidden_layers:
             raise ValueError(
-                f"layer_types length ({len(self.layer_types)}) != num_hidden_layers ({self.num_hidden_layers})"
+                f"block_types length ({len(self.block_types)}) != num_hidden_layers ({self.num_hidden_layers})"
             )
 
     def expected_param_breakdown(self) -> Dict[str, int]:
         d = self.hidden_size
-        n_gdn = sum(1 for t in self.layer_types if t == "gdn2")
-        n_gqa = sum(1 for t in self.layer_types if t == "gqa")
+        n_gdn = sum(1 for t in self.block_types if t == "gdn2")
+        n_gqa = sum(1 for t in self.block_types if t == "gqa")
         per_gdn = (
             8 * d * d
             + 3 * d * self.gdn_conv_kernel
@@ -175,3 +179,6 @@ class NulzorConfig(PretrainedConfig):
 
     def expected_shipped_params(self) -> int:
         return sum(self.expected_param_breakdown().values())
+
+
+NulzorConfig.register_for_auto_class()

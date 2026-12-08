@@ -196,15 +196,16 @@ class GatedGQA(nn.Module):
             q_rot, k_rot, v_exp_all, attn_mask=attn_bias, is_causal=False
         )  # (B, H_q, T, D_h)
 
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
         if self.use_xsa:
-            v_hat = F.normalize(v_exp_cur.float(), p=2, dim=-1, eps=1e-6).to(y.dtype)
+            v_hat = F.normalize(v_exp_cur.to(acc), p=2, dim=-1, eps=1e-6).to(y.dtype)
             proj = (y * v_hat).sum(dim=-1, keepdim=True) * v_hat
             z = y - proj
         else:
             z = y
 
         z_flat = z.permute(0, 2, 1, 3).reshape(B, T, H_q * D_h)
-        g_out = torch.sigmoid(self.w_g_out(x).float()).to(z_flat.dtype)
+        g_out = torch.sigmoid(self.w_g_out(x).to(acc)).to(z_flat.dtype)
         out = self.w_o(z_flat * g_out)
 
         new_cache = GQACache(

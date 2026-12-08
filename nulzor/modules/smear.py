@@ -24,7 +24,8 @@ class SmearGate(nn.Module):
         Returns (out, last_input_x) where last_input_x is raw pre-smear x[:, -1, :] for stateful decode.
         """
         B, T, D = x.shape
-        gate = torch.sigmoid(self.s.float()).to(x.dtype)  # (D,)
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
+        gate = torch.sigmoid(self.s.to(acc)).to(x.dtype)  # (D,)
         if prev_state is None:
             shifted = torch.zeros_like(x)
             if T > 1:

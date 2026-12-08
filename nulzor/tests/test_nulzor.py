@@ -331,3 +331,134 @@ def test_14_batch_invariance():
         l_unbatched = F.log_softmax(m(seq_short).logits, dim=-1)
         l_batched = F.log_softmax(m(seq_padded, attention_mask=attn_mask).logits[:1, :5, :], dim=-1)
     assert (l_unbatched - l_batched).abs().max().item() <= 1e-4
+
+
+# Test 12 (CPU core): standalone export + trust_remote_code clean-room pull + generate + secret_scan
+def test_12_export_and_clean_room_publish():
+    from publish_to_hf import (
+        build_staging_dir,
+        clean_room_verify,
+        export_shipped_model,
+        secret_scan,
+        verify_export_dir,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    assert secret_scan(repo_root) == []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        tok_dir = tmp_path / "tok"
+        export_dir = tmp_path / "export"
+        stage_dir = tmp_path / "stage"
+
+        train_from_iterator(
+            ["Compute 12 + 34 = 46.", "Hello world 99!"] * 40,
+            tok_dir,
+            vocab_size=4096,
+        )
+        cfg = NulzorConfig(use_mtp=True, use_spab=True)
+        m = NulzorForCausalLM(cfg)
+        shipped = export_shipped_model(m, export_dir, repo_root, tokenizer_dir=tok_dir)
+        assert shipped == 2_995_326
+
+        verify_export_dir(export_dir)
+        build_staging_dir(repo_root, export_dir, tok_dir, repo_root / "records", stage_dir)
+        res = clean_room_verify("local/Nulzor-3M", token=None, local_only_dir=stage_dir)
+        assert res["ok"]
+
+
+def test_spab_table_and_lookup_parity():
+    from data.spab import SPABBiasLookup, build_spab_table
+
+    with tempfile.TemporaryDirectory() as tmp:
+        shard = Path(tmp) / "s0.bin"
+        # Pack repeating pattern [BOS=2, 10, 11, 12, 13, EOS=1, ...]
+        pat = np.array(([2, 10, 11, 12, 13, 1] * 171)[:1024] * 16, dtype=np.uint16)
+        pat.tofile(shard)
+        tbl, stats = build_spab_table(
+            [shard],
+            vocab_size=128,
+            window=4,
+            num_buckets=4096,
+            min_count=2,
+        )
+        assert stats["occupied_buckets"] > 0
+        # Verify SPABBiasLookup hits non-zero bias on intra-doc pair (10 -> 11) and 0 cross-doc
+        lookup = SPABBiasLookup(tbl, window=4)
+        toks = torch.tensor([[2, 10, 11, 1, 2, 11]], dtype=torch.long)
+        allow = torch.tensor(
+            [[
+                [1, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0],
+                [1, 1, 1, 0, 0, 0],
+                [1, 1, 1, 1, 0, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 1, 1],
+            ]],
+            dtype=torch.bool,
+        )
+        bias = lookup(toks, toks, allow)
+        assert bias.shape == (1, 6, 6)
+        assert bias[0, 2, 1].item() != 0.0
+        assert bias[0, 5, 1].item() == 0.0  # cross-doc masked
+
+
+def test_three_phase_mini_e2e():
+    from types import SimpleNamespace
+    from data.spab import build_spab_table
+    from train import train as run_train
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tok_dir = root / "tok"
+        shard_dir = root / "shards"
+        (shard_dir / "stable").mkdir(parents=True)
+        (shard_dir / "decay").mkdir(parents=True)
+        ckpt_dir = root / "ckpts"
+        export_dir = root / "export"
+        rec_dir = root / "records"
+
+        train_from_iterator(["Compute 12 + 34 = 46.", "Hello world 99!"] * 40, tok_dir, vocab_size=4096)
+        rows = np.full((8, 1024), 10, dtype=np.uint16)
+        rows[:, 0] = 2
+        rows[:, -1] = 1
+        rows.tofile(shard_dir / "stable" / "s0.bin")
+        rows.tofile(shard_dir / "decay" / "d0.bin")
+        spab_path = rec_dir / "spab_table_fp16.pt"
+        build_spab_table([shard_dir / "stable" / "s0.bin"], vocab_size=4096, window=8, num_buckets=100_000, output_dir=rec_dir)
+
+        args = SimpleNamespace(
+            preset="smoke",
+            token_budget=8 * 1024 * 6,  # 6 steps across 3 phases
+            batch_tokens=8 * 1024,
+            micro_batch=1,
+            grad_accum=1,
+            gdn_chunk=32,
+            lr_muon=0.01,
+            lr_adamw=0.003,
+            warmup_max=2,
+            min_lr_frac=0.1,
+            mtp_weight=0.2,
+            distill_t=2.0,
+            seed=42,
+            precision="fp32",
+            ckpt_every_steps=2,
+            ckpt_every_mins=60,
+            max_gpu_hours=24.0,
+            gdn_decay_bias=False,
+            tokenizer_dir=str(tok_dir),
+            shard_dir=str(shard_dir),
+            spab_table=str(spab_path),
+            checkpoint_dir=str(ckpt_dir),
+            export_dir=str(export_dir),
+            records_dir=str(rec_dir),
+            resume_from=None,
+        )
+        run_train(args)
+        assert (ckpt_dir / "phase_p1_end.pt").exists()
+        assert (ckpt_dir / "phase_p2_end.pt").exists()
+        assert (ckpt_dir / "phase_p3_end.pt").exists()
+        assert (export_dir / "model.safetensors").exists()
+        assert (export_dir / "modeling_nulzor.py").exists()
+        assert (export_dir / "tokenizer.json").exists()

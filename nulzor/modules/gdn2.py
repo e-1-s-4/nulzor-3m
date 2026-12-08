@@ -139,13 +139,14 @@ class GatedDeltaNet2(nn.Module):
         k = F.silu(k_c).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
         v = F.silu(v_c).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
 
-        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
-        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
+        q = F.normalize(q.to(acc), p=2, dim=-1, eps=1e-6).to(x.dtype)
+        k = F.normalize(k.to(acc), p=2, dim=-1, eps=1e-6).to(x.dtype)
 
-        d = torch.sigmoid(self.w_d(x).float()).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
-        b = torch.sigmoid(self.w_b(x).float()).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
-        w = torch.sigmoid(self.w_w(x).float()).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
-        g = torch.sigmoid(self.w_g(x).float()).to(x.dtype)
+        d = torch.sigmoid(self.w_d(x).to(acc)).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
+        b = torch.sigmoid(self.w_b(x).to(acc)).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
+        w = torch.sigmoid(self.w_w(x).to(acc)).view(x.shape[0], x.shape[1], self.num_heads, self.head_dim)
+        g = torch.sigmoid(self.w_g(x).to(acc)).to(x.dtype)
 
         return q, k, v, v_raw, d, b, w, g, q_hist, k_hist, v_hist, hist_docs
 
@@ -158,14 +159,15 @@ class GatedDeltaNet2(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, GDN2State]:
         B, T, _ = x.shape
         H, K = self.num_heads, self.head_dim
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
         q, k, v, v_raw, d, b, w, g, q_hist, k_hist, v_hist, hist_docs = self._project_and_conv(
             x, doc_ids, vres_add=vres_add, state=state
         )
 
         S = (
-            state.S.float().clone()
+            state.S.to(acc).clone()
             if state is not None
-            else torch.zeros((B, H, K, K), dtype=torch.float32, device=x.device)
+            else torch.zeros((B, H, K, K), dtype=acc, device=x.device)
         )
         prev_doc = (
             state.last_doc_id.clone()
@@ -174,10 +176,10 @@ class GatedDeltaNet2(nn.Module):
         )
 
         outputs = []
-        qf, kf, vf = q.float(), k.float(), v.float()
+        qf, kf, vf = q.to(acc), k.to(acc), v.to(acc)
         for t in range(T):
             doc_t = doc_ids[:, t]
-            cont = (doc_t == prev_doc).float().view(B, 1, 1, 1)
+            cont = (doc_t == prev_doc).to(acc).view(B, 1, 1, 1)
             S = S * cont
             prev_doc = doc_t
 
@@ -216,24 +218,25 @@ class GatedDeltaNet2(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, GDN2State]:
         B, T, _ = x.shape
         H, K = self.num_heads, self.head_dim
+        acc = torch.float64 if x.dtype == torch.float64 else torch.float32
         q, k, v, v_raw, d, b, w, g, q_hist, k_hist, v_hist, hist_docs = self._project_and_conv(
             x, doc_ids, vres_add=vres_add, state=state
         )
 
-        # Transpose to (B, H, T, K) in fp32 for stable chunked triangular solve & log-space decay
-        qf = q.permute(0, 2, 1, 3).float()
-        kf = k.permute(0, 2, 1, 3).float()
-        vf = v.permute(0, 2, 1, 3).float()
-        df = d.permute(0, 2, 1, 3).float()
-        bf = b.permute(0, 2, 1, 3).float()
-        wf = w.permute(0, 2, 1, 3).float()
+        # Transpose to (B, H, T, K) in fp32 (or fp64 for gradcheck) for stable chunked triangular solve & log-space decay
+        qf = q.permute(0, 2, 1, 3).to(acc)
+        kf = k.permute(0, 2, 1, 3).to(acc)
+        vf = v.permute(0, 2, 1, 3).to(acc)
+        df = d.permute(0, 2, 1, 3).to(acc)
+        bf = b.permute(0, 2, 1, 3).to(acc)
+        wf = w.permute(0, 2, 1, 3).to(acc)
 
         log_d = torch.log(df.clamp(min=1e-6))  # (B, H, T, K), <= 0
 
         S = (
-            state.S.float().clone()
+            state.S.to(acc).clone()
             if state is not None
-            else torch.zeros((B, H, K, K), dtype=torch.float32, device=x.device)
+            else torch.zeros((B, H, K, K), dtype=acc, device=x.device)
         )
         prev_doc = (
             state.last_doc_id.clone()
@@ -277,7 +280,7 @@ class GatedDeltaNet2(nn.Module):
             start_idx = torch.where(is_start, idx, torch.zeros_like(idx))
             last_start = torch.cummax(start_idx, dim=1).values  # (B, Lc)
             # Offset is cs_ld at (last_start - 1) when last_start > 0
-            zero_pad = torch.zeros((B, H, 1, K), dtype=torch.float32, device=x.device)
+            zero_pad = torch.zeros((B, H, 1, K), dtype=acc, device=x.device)
             cs_prev = torch.cat([zero_pad, cs_ld[:, :, :-1, :]], dim=2)
             base_ld = torch.gather(
                 cs_prev,
@@ -294,7 +297,7 @@ class GatedDeltaNet2(nn.Module):
 
             # Incoming state S only applies to tokens still in incoming segment (doc_c == prev_doc continuously from start)
             cont_incoming = (doc_c == prev_doc.unsqueeze(1)) & (seg_id == 0)
-            exp_G_in = torch.exp(G.clamp(min=-30.0, max=0.0)) * cont_incoming.view(B, 1, Lc, 1).float()
+            exp_G_in = torch.exp(G.clamp(min=-30.0, max=0.0)) * cont_incoming.view(B, 1, Lc, 1).to(acc)
 
             bk = bc * kc  # (B, H, Lc, K)
             # Strictly lower triangular L[t, s] = sum_k (bk_t * decay_ts[t, s] * k_s) for t > s in same seg
@@ -305,7 +308,7 @@ class GatedDeltaNet2(nn.Module):
             pred_in = torch.einsum("bhkv,bhtk->bhtv", S, bk * exp_G_in)
             rhs = wc * vc - pred_in  # (B, H, Lc, V)
 
-            eye = torch.eye(Lc, dtype=torch.float32, device=x.device).view(1, 1, Lc, Lc)
+            eye = torch.eye(Lc, dtype=acc, device=x.device).view(1, 1, Lc, Lc)
             U = torch.linalg.solve_triangular(eye + L, rhs, upper=False, unitriangular=True)
 
             # Output: S^T (q_t * exp_G_in_t) + sum_{s <= t, same_seg} (q_t * decay_ts * k_s) * U_s
@@ -318,12 +321,12 @@ class GatedDeltaNet2(nn.Module):
 
             # Update boundary state S at end of chunk (belonging to last segment seg_id[:, -1])
             last_seg = seg_id[:, -1:]  # (B, 1)
-            in_last_seg = (seg_id == last_seg).view(B, 1, Lc, 1).float()
+            in_last_seg = (seg_id == last_seg).view(B, 1, Lc, 1).to(acc)
             G_end = G[:, :, -1:, :]  # (B, H, 1, K)
             decay_to_end = torch.exp((G_end - G).clamp(min=-30.0, max=0.0)) * in_last_seg
 
             # Does the incoming S survive to chunk end? Only if no doc start occurred inside this chunk!
-            no_reset_in_chunk = (last_seg.squeeze(1) == 0).view(B, 1, 1, 1).float()
+            no_reset_in_chunk = (last_seg.squeeze(1) == 0).view(B, 1, 1, 1).to(acc)
             S_decayed = S * torch.exp(G_end.squeeze(2).clamp(min=-30.0, max=0.0)).unsqueeze(-1) * no_reset_in_chunk
             S = S_decayed + torch.einsum("bhsk,bhsv->bhkv", kc * decay_to_end, U)
             prev_doc = doc_c[:, -1]

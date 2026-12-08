@@ -6,9 +6,12 @@ import argparse
 import hashlib
 import json
 import random
+import sys
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from data.decontam import Decontaminator
 from data.mix import DataSourceSpec, compute_token_plan, get_phase_sources

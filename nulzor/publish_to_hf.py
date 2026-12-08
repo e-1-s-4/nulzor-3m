@@ -12,10 +12,119 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List
-
+from typing import List, Optional
 
 SECRET_REGEX = re.compile(r"hf_[A-Za-z0-9]{16,}")
+
+
+def build_standalone_modeling_py(repo_root: Path) -> str:
+    """
+    Bundles modules/{residuals,smear,bigram,abacus,cope,gdn2,gqa,mtp}.py and modeling_nulzor.py
+    into a single self-contained modeling_nulzor.py for HF trust_remote_code=True clean-room loading.
+    """
+    module_order = [
+        "residuals.py",
+        "smear.py",
+        "bigram.py",
+        "abacus.py",
+        "cope.py",
+        "gdn2.py",
+        "gqa.py",
+        "mtp.py",
+    ]
+
+    inlined_chunks: List[str] = []
+    for fname in module_order:
+        src = (repo_root / "modules" / fname).read_text(encoding="utf-8")
+        kept_lines: List[str] = []
+        skip_docstring = True
+        in_doc = False
+        for line in src.splitlines():
+            stripped = line.strip()
+            if skip_docstring:
+                if not stripped:
+                    continue
+                if stripped.startswith('"""') or stripped.startswith("'''"):
+                    q = stripped[:3]
+                    if stripped.count(q) >= 2 and len(stripped) > 3:
+                        skip_docstring = False
+                        continue
+                    in_doc = not in_doc
+                    if not in_doc:
+                        skip_docstring = False
+                    continue
+                if in_doc:
+                    if '"""' in stripped or "'''" in stripped:
+                        in_doc = False
+                        skip_docstring = False
+                    continue
+                skip_docstring = False
+
+            if stripped.startswith("from __future__"):
+                continue
+            if stripped.startswith("from ."):
+                continue
+            if stripped in {
+                "import math",
+                "from dataclasses import dataclass, field",
+                "from typing import Any, Dict, Iterable, List, Optional, Tuple, Union",
+                "from typing import Iterable, Optional, Tuple",
+                "from typing import Optional, Tuple",
+                "from typing import List",
+                "import torch",
+                "import torch.nn as nn",
+                "import torch.nn.functional as F",
+            }:
+                continue
+            kept_lines.append(line)
+        inlined_chunks.append(f"# --- Inlined from modules/{fname} ---\n" + "\n".join(kept_lines).strip())
+
+    modeling_src = (repo_root / "modeling_nulzor.py").read_text(encoding="utf-8")
+    out_lines: List[str] = []
+    injected = False
+    for line in modeling_src.splitlines():
+        s = line.strip()
+        if s == "from configuration_nulzor import NulzorConfig":
+            out_lines.append("from typing import Iterable")
+            out_lines.append("try:")
+            out_lines.append("    from .configuration_nulzor import NulzorConfig")
+            out_lines.append("except ImportError:")
+            out_lines.append("    from configuration_nulzor import NulzorConfig")
+            continue
+        if s.startswith("from modules."):
+            if not injected:
+                out_lines.append("\n" + "\n\n".join(inlined_chunks) + "\n")
+                injected = True
+            continue
+        out_lines.append(line)
+
+    return "\n".join(out_lines) + "\n"
+
+
+def export_shipped_model(
+    model,
+    export_dir: Path,
+    repo_root: Path,
+    tokenizer_dir: Optional[Path] = None,
+) -> int:
+    """Strips training-only modules, enforces INV-01, and writes a self-contained HF export directory."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    model.detach_training_modules()
+    shipped_params = model.count_shipped_params()
+    expected = 2_996_190 if model.config.gdn_decay_bias else 2_995_326
+    if shipped_params >= 3_000_000 or shipped_params != expected:
+        raise AssertionError(f"INV-01 param count mismatch at export: {shipped_params} != {expected}")
+
+    model.save_pretrained(export_dir, safe_serialization=True)
+    shutil.copy2(repo_root / "configuration_nulzor.py", export_dir / "configuration_nulzor.py")
+    (export_dir / "modeling_nulzor.py").write_text(build_standalone_modeling_py(repo_root), encoding="utf-8")
+
+    if tokenizer_dir is not None and tokenizer_dir.exists():
+        for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "nulzor_tokenizer_meta.json"):
+            src = tokenizer_dir / fname
+            if src.exists():
+                shutil.copy2(src, export_dir / fname)
+    return shipped_params
 
 
 def secret_scan(root: Path) -> List[str]:
@@ -106,7 +215,7 @@ def clean_room_verify(repo_id: str, token: Optional[str], local_only_dir: Option
             "import sys; sys.path = [p for p in sys.path if 'nulzor' not in p]; "
             "from transformers import AutoModelForCausalLM, AutoTokenizer; "
             f"m = AutoModelForCausalLM.from_pretrained({str(target)!r}, trust_remote_code=True); "
-            f"tok = AutoTokenizer.from_pretrained({str(target)!r}); "
+            f"tok = AutoTokenizer.from_pretrained({str(target)!r}, trust_remote_code=True); "
             "assert m.config.model_type == 'nulzor'; "
             "n = m.count_shipped_params(); "
             "assert n == 2995326 or (m.config.gdn_decay_bias and n == 2996190), f'bad params {n}'; "
@@ -136,17 +245,24 @@ def build_staging_dir(
         if src.exists():
             shutil.copy2(src, staging_dir / fname)
 
-    # Copy HF trust_remote_code modules
-    for fname in ("configuration_nulzor.py", "modeling_nulzor.py", "README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "requirements.txt"):
+    # Copy HF trust_remote_code modules (prefer standalone exported files if available)
+    for fname in ("configuration_nulzor.py", "modeling_nulzor.py"):
+        src = export_dir / fname if (export_dir / fname).exists() else repo_root / fname
+        if fname == "modeling_nulzor.py" and not (export_dir / fname).exists():
+            (staging_dir / fname).write_text(build_standalone_modeling_py(repo_root), encoding="utf-8")
+        elif src.exists():
+            shutil.copy2(src, staging_dir / fname)
+
+    for fname in ("README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "requirements.txt"):
         src = repo_root / fname
         if src.exists():
             shutil.copy2(src, staging_dir / fname)
 
     shutil.copytree(repo_root / "modules", staging_dir / "modules", dirs_exist_ok=True)
 
-    # Tokenizer files
+    # Tokenizer files (prefer export_dir if copied there, else tokenizer_dir)
     for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
-        src = tokenizer_dir / fname
+        src = export_dir / fname if (export_dir / fname).exists() else tokenizer_dir / fname
         if src.exists():
             shutil.copy2(src, staging_dir / fname)
 
