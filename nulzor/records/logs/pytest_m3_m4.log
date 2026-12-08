@@ -1,0 +1,38 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /content/nulzor-3m/nulzor
+plugins: anyio-4.16.0, platformdirs-4.14.9, typeguard-4.6.1, langsmith-0.16.6
+collecting ... collected 29 items
+
+tests/test_nulzor.py::test_01_param_count PASSED                         [  3%]
+tests/test_nulzor.py::test_02_gradcheck PASSED                           [  6%]
+tests/test_nulzor.py::test_03_gdn2_parity PASSED                         [ 10%]
+tests/test_nulzor.py::test_04_doc_isolation PASSED                       [ 13%]
+tests/test_nulzor.py::test_05_decode_cache_parity PASSED                 [ 17%]
+tests/test_nulzor.py::test_06_overfit PASSED                             [ 20%]
+tests/test_nulzor.py::test_07_muon_scaler_skip_both PASSED               [ 24%]
+tests/test_nulzor.py::test_08_tokenizer PASSED                           [ 27%]
+tests/test_nulzor.py::test_09_decontam PASSED                            [ 31%]
+tests/test_nulzor.py::test_10_resume_equivalence PASSED                  [ 34%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_attn_res] PASSED        [ 37%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_smear] PASSED           [ 41%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_bigram] PASSED          [ 44%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_abacus] PASSED          [ 48%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_cope] PASSED            [ 51%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_xsa] PASSED             [ 55%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_vres] PASSED            [ 58%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_x0_lambda] PASSED       [ 62%]
+tests/test_nulzor.py::test_11_ablation_smoke[use_qk_gain] PASSED         [ 65%]
+tests/test_nulzor.py::test_13_init_sanity PASSED                         [ 68%]
+tests/test_nulzor.py::test_14_batch_invariance PASSED                    [ 72%]
+tests/test_nulzor.py::test_12_export_and_clean_room_publish PASSED       [ 75%]
+tests/test_nulzor.py::test_spab_table_and_lookup_parity PASSED           [ 79%]
+tests/test_nulzor.py::test_three_phase_mini_e2e PASSED                   [ 82%]
+tests/test_static_pure_py.py::NulzorStaticTests::test_decontam_positive_control_and_short PASSED [ 86%]
+tests/test_static_pure_py.py::NulzorStaticTests::test_exact_param_report PASSED [ 89%]
+tests/test_static_pure_py.py::NulzorStaticTests::test_license_mode_redistribution PASSED [ 93%]
+tests/test_static_pure_py.py::NulzorStaticTests::test_phase_proportions_and_schedule PASSED [ 96%]
+tests/test_static_pure_py.py::NulzorStaticTests::test_secret_scan_clean PASSED [100%]
+
+============================= 29 passed in 44.89s ==============================

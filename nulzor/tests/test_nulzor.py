@@ -196,7 +196,7 @@ def test_07_muon_scaler_skip_both():
     w_adam_before = m.model.embed_tokens.weight.clone()
 
     loss = m(x, labels=x).loss
-    loss.backward()
+    scaler.scale(loss).backward()
     m.model.layers[0].mlp.w_gate.weight.grad.fill_(float("inf"))
     stepped, _ = grad_scaler_step(scaler, opt_m, opt_a, m)
     if torch.cuda.is_available():
