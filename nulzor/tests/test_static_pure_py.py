@@ -105,18 +105,19 @@ class NulzorStaticTests(unittest.TestCase):
         self.assertNotIn("YOUR_USERNAME/", joined)
         self.assertIn("AUTO/Nulzor-3M", joined)
 
-    def test_tokenizer_config_cross_version_and_meta(self):
-        tok_cfg = json.loads((ROOT / "tokenizer" / "tokenizer_config.json").read_text(encoding="utf-8"))
-        self.assertEqual(tok_cfg["tokenizer_class"], "PreTrainedTokenizerFast")
-        self.assertEqual(tok_cfg["model_max_length"], 1024)
-        self.assertTrue(tok_cfg["add_bos_token"])
-        self.assertEqual(tok_cfg["pad_token"], "<pad>")
-        self.assertEqual(tok_cfg["eos_token"], "<eos>")
-        self.assertEqual(tok_cfg["bos_token"], "<bos>")
+    def test_tokenizer_artifacts_not_committed_and_trainer_valid(self):
+        # Trained tokenizer artifacts are generated at runtime in M1 (not committed to git)
+        for fname in ("tokenizer.json", "tokenizer_config.json", "nulzor_tokenizer_meta.json"):
+            self.assertFalse((ROOT / "tokenizer" / fname).exists(), f"{fname} should not be committed in tokenizer/")
 
-        meta = json.loads((ROOT / "tokenizer" / "nulzor_tokenizer_meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(meta["digit_token_ids"]), 10)
-        self.assertEqual(meta["vocab_size"], 4096)
+        gitignore_text = (ROOT.parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("nulzor/tokenizer/tokenizer.json", gitignore_text)
+
+        trainer_src = (ROOT / "tokenizer" / "train_tokenizer.py").read_text(encoding="utf-8")
+        self.assertIn("PreTrainedTokenizerFast", trainer_src)
+        self.assertIn('tok_cfg["model_max_length"] = 1024', trainer_src)
+        self.assertIn('tok_cfg["add_bos_token"] = True', trainer_src)
+        self.assertIn("--license-mode", trainer_src)
 
     def test_license_consistency_and_schedule_invariants(self):
         import tempfile

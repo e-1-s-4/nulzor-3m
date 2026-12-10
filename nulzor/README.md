@@ -83,14 +83,12 @@ mkdir -p records/logs && pip freeze > records/pip_freeze.txt
 ```bash
 PYTHONPATH=. pytest -v tests/ | tee records/logs/pytest_m3_m4.log
 ```
-3. **M1 — Tokenizer & Decontaminated Shards + SPAB Table:**
+3. **M1 — Train 4096 Digit-Split Tokenizer & Build Decontaminated Shards + SPAB Table:**
 ```bash
 PRESET=smoke          # Start with 'smoke' (50M) to validate end-to-end; switch to 'colab' (3B) or 'colab-fast' (1B) after M5
 LICENSE_MODE=full     # 'full' -> CC-BY-NC-SA-4.0 weights | 'clean' -> Apache-2.0 weights
 
-# Optional: retrain tokenizer from scratch (repo already includes verified tokenizer/ files)
-# PYTHONPATH=. python3 tokenizer/train_tokenizer.py --output-dir tokenizer --num-docs 400000
-
+PYTHONPATH=. python3 tokenizer/train_tokenizer.py --output-dir tokenizer --num-docs 400000 --license-mode $LICENSE_MODE
 PYTHONPATH=. python3 data/pipeline.py --preset $PRESET --license-mode $LICENSE_MODE --shard-dir data/shards --records-dir records
 ```
 4. **M5 — T4 Feasibility Benchmark (`eager` vs `torch.compile`, VRAM, ETA):**

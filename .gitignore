@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+nulzor/tokenizer/tokenizer.json
+nulzor/tokenizer/tokenizer_config.json
+nulzor/tokenizer/special_tokens_map.json
+nulzor/tokenizer/nulzor_tokenizer_meta.json

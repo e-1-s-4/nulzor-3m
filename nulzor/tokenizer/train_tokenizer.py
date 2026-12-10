@@ -78,6 +78,12 @@ def train_from_iterator(
         tok_cfg.pop("backend", None)
         tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
+    # Explicitly guarantee reserved token IDs before saving metadata
+    assert fast.pad_token_id == 0 and fast.eos_token_id == 1 and fast.bos_token_id == 2, (
+        f"Expected PAD=0, EOS=1, BOS=2, got {(fast.pad_token_id, fast.eos_token_id, fast.bos_token_id)}"
+    )
+    assert fast.vocab_size == vocab_size, f"Expected vocab_size={vocab_size}, got {fast.vocab_size}"
+
     # Write explicit digit verification & metadata
     check = verify_digit_isolation(fast)
     if not check["ok"]:
@@ -99,18 +105,18 @@ def train_from_iterator(
     return output_dir
 
 
-def stream_stable_sample(num_docs: int = 400_000) -> Iterator[str]:
-    import sys
+def stream_stable_sample(num_docs: int = 400_000, license_mode: str = "full") -> Iterator[str]:
+    import math
     import time
     from datasets import load_dataset
     from data.mix import get_phase_sources
 
-    sources = get_phase_sources("stable", license_mode="full")
-    per_source = max(1000, num_docs // len(sources))
+    sources = get_phase_sources("stable", license_mode=license_mode)
     yielded = 0
     for src in sources:
         if yielded >= num_docs:
             break
+        per_source = max(100, math.ceil(num_docs * src.weight))
         for attempt in range(3):
             try:
                 ds = load_dataset(src.repo_id, src.config, split=src.split, streaming=True)
@@ -133,22 +139,26 @@ def stream_stable_sample(num_docs: int = 400_000) -> Iterator[str]:
                 else:
                     time.sleep(2.0 * (attempt + 1))
 
+    if yielded < min(100, num_docs):
+        raise RuntimeError(f"Collected only {yielded} documents for tokenizer training (expected >= {min(100, num_docs)}).")
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, default=Path("tokenizer"))
     parser.add_argument("--num-docs", type=int, default=400_000)
     parser.add_argument("--vocab-size", type=int, default=4096)
+    parser.add_argument("--license-mode", choices=["full", "clean"], default="full")
     parser.add_argument("--units-first", action="store_true", default=False)
     args = parser.parse_args()
 
     out = train_from_iterator(
-        stream_stable_sample(args.num_docs),
+        stream_stable_sample(args.num_docs, license_mode=args.license_mode),
         args.output_dir,
         vocab_size=args.vocab_size,
         units_first=args.units_first,
     )
-    print(f"Saved digit-split BPE tokenizer to {out}")
+    print(f"Saved digit-split BPE tokenizer (license_mode={args.license_mode}) to {out}")
 
 
 if __name__ == "__main__":
