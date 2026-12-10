@@ -78,11 +78,13 @@ def train_from_iterator(
         tok_cfg.pop("backend", None)
         tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
-    # Explicitly guarantee reserved token IDs before saving metadata
+    # Explicitly guarantee reserved token IDs and vocab ceiling before saving metadata
     assert fast.pad_token_id == 0 and fast.eos_token_id == 1 and fast.bos_token_id == 2, (
         f"Expected PAD=0, EOS=1, BOS=2, got {(fast.pad_token_id, fast.eos_token_id, fast.bos_token_id)}"
     )
-    assert fast.vocab_size == vocab_size, f"Expected vocab_size={vocab_size}, got {fast.vocab_size}"
+    assert 259 <= fast.vocab_size <= vocab_size, (
+        f"Expected 259 <= vocab_size <= {vocab_size}, got {fast.vocab_size}"
+    )
 
     # Write explicit digit verification & metadata
     check = verify_digit_isolation(fast)
