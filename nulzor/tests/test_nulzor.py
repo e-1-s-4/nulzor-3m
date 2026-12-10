@@ -479,8 +479,21 @@ def test_abacus_vectorized_parity_and_step():
         expected_doc1 = digit_place_values([2, 16, 17], digit_ids)
         # Verify final run state corresponds to last token in seq (2nd digit in doc1 -> run=2)
         assert int(full_run[0].item()) == 2
-        assert expected_doc0 == [-1, 0, 1, 2, -1, 0, 1, -1]
-        assert expected_doc1 == [-1, 0, 1]
+        assert expected_doc0 == [0, 0, 1, 2, 0, 0, 1, 0]
+        assert expected_doc1 == [0, 0, 1]
+
+        # Direct embedding parity against reference place indices (including doc reset between adjacent digits)
+        ref_places = torch.tensor([expected_doc0 + expected_doc1], dtype=torch.long)
+        is_d = torch.isin(seq, torch.tensor(digit_ids, dtype=torch.long)).unsqueeze(-1).to(full_emb.dtype)
+        ref_emb = ab.proj(ab.table(ref_places)) * is_d
+        assert torch.allclose(full_emb, ref_emb, atol=1e-6)
+
+        seq_adj = torch.tensor([[11, 12, 13, 14]], dtype=torch.long)
+        dc_adj = torch.tensor([[0, 1, 0, 1]], dtype=torch.bool)
+        emb_adj, run_adj = ab(seq_adj, dc_adj)
+        ref_adj = ab.proj(ab.table(torch.tensor([[0, 1, 0, 1]], dtype=torch.long)))
+        assert torch.allclose(emb_adj, ref_adj, atol=1e-6)
+        assert int(run_adj[0].item()) == 2
 
         # Stepwise decode parity across doc boundary
         prev = None
@@ -505,7 +518,6 @@ def test_shard_stream_mixing_and_resume():
         s1.tofile(d / "b_src.bin")
 
         stream_a = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
-        stream_b = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
 
         b1 = stream_a.next_batch(4, torch.device("cpu"))
         b2 = stream_a.next_batch(4, torch.device("cpu"))
@@ -514,8 +526,7 @@ def test_shard_stream_mixing_and_resume():
         assert vals == {10, 20}
 
         # Bitwise-exact resume mid-epoch and across epoch boundary
-        stream_b.next_batch(4, torch.device("cpu"))
-        saved = stream_b.state_dict()
+        saved = stream_a.state_dict()
         stream_c = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
         stream_c.load_state_dict(saved)
 
