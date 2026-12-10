@@ -290,7 +290,9 @@ class NulzorModel(nn.Module):
                 else:
                     gqa_idx = self._gqa_v_idx[l]
                     if v3 is None and v0 is not None:
-                        v0_mean = v0.view(B, T, self.config.gdn_num_heads, self.config.gdn_head_dim).mean(dim=-2)
+                        v0_mean = v0.reshape(B, T, self.config.gdn_num_heads, self.config.gdn_head_dim).mean(dim=-2)
+                        if self.config.num_key_value_heads > 1:
+                            v0_mean = v0_mean.repeat(1, 1, self.config.num_key_value_heads)
                         vres_add = self.v_lambdas[gqa_idx].to(h_mix.dtype) * v0_mean
                     elif v3 is not None:
                         vres_add = self.v_lambdas[gqa_idx].to(h_mix.dtype) * v3

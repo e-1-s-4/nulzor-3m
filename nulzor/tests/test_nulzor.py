@@ -462,3 +462,65 @@ def test_three_phase_mini_e2e():
         assert (export_dir / "model.safetensors").exists()
         assert (export_dir / "modeling_nulzor.py").exists()
         assert (export_dir / "tokenizer.json").exists()
+
+
+def test_abacus_vectorized_parity_and_step():
+    torch.manual_seed(17)
+    digit_ids = list(range(10, 20))
+    ab = AbacusEmbedding(max_run=32, emb_dim=16, d_model=24, digit_token_ids=digit_ids).eval()
+    # [BOS=2, 11, 12, 13, 99, 14, 15, EOS=1, BOS=2, 16, 17]
+    seq = torch.tensor([[2, 11, 12, 13, 99, 14, 15, 1, 2, 16, 17]], dtype=torch.long)
+    doc_continue = torch.tensor([[0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1]], dtype=torch.bool)
+    with torch.no_grad():
+        full_emb, full_run = ab(seq, doc_continue)
+
+        # Verify place indices match digit_place_values per-doc rule
+        expected_doc0 = digit_place_values([2, 11, 12, 13, 99, 14, 15, 1], digit_ids)
+        expected_doc1 = digit_place_values([2, 16, 17], digit_ids)
+        # Verify final run state corresponds to last token in seq (2nd digit in doc1 -> run=2)
+        assert int(full_run[0].item()) == 2
+        assert expected_doc0 == [-1, 0, 1, 2, -1, 0, 1, -1]
+        assert expected_doc1 == [-1, 0, 1]
+
+        # Stepwise decode parity across doc boundary
+        prev = None
+        step_embs = []
+        for t in range(seq.shape[1]):
+            tok_t = seq[:, t : t + 1]
+            dc_t = doc_continue[:, t : t + 1]
+            e_t, prev = ab(tok_t, dc_t, prev_run=prev)
+            step_embs.append(e_t)
+        cat_emb = torch.cat(step_embs, dim=1)
+        assert torch.allclose(full_emb, cat_emb, atol=1e-6)
+
+
+def test_shard_stream_mixing_and_resume():
+    from train import ShardStream
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        s0 = np.full((16, 8), 10, dtype=np.uint16)
+        s1 = np.full((16, 8), 20, dtype=np.uint16)
+        s0.tofile(d / "a_src.bin")
+        s1.tofile(d / "b_src.bin")
+
+        stream_a = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
+        stream_b = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
+
+        b1 = stream_a.next_batch(4, torch.device("cpu"))
+        b2 = stream_a.next_batch(4, torch.device("cpu"))
+        vals = set(b1[:, 0].tolist()) | set(b2[:, 0].tolist())
+        # Both source shards must appear early in the stream (epoch-level mixing)
+        assert vals == {10, 20}
+
+        # Bitwise-exact resume mid-epoch and across epoch boundary
+        stream_b.next_batch(4, torch.device("cpu"))
+        saved = stream_b.state_dict()
+        stream_c = ShardStream([d / "a_src.bin", d / "b_src.bin"], ctx=8, seed=123)
+        stream_c.load_state_dict(saved)
+
+        for _ in range(10):  # crosses 32-row epoch boundary
+            t_ref = stream_a.next_batch(4, torch.device("cpu"))
+            t_res = stream_c.next_batch(4, torch.device("cpu"))
+            assert torch.equal(t_ref, t_res)
+

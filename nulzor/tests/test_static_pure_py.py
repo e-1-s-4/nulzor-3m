@@ -81,6 +81,66 @@ class NulzorStaticTests(unittest.TestCase):
     def test_secret_scan_clean(self):
         self.assertEqual(secret_scan(ROOT), [])
 
+    def test_colab_notebook_valid_json_and_ast(self):
+        import ast
+
+        nb = json.loads((ROOT / "colab_run.ipynb").read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        md_cells = [c for c in nb["cells"] if c.get("cell_type") == "markdown"]
+        self.assertGreaterEqual(len(code_cells), 7)
+        self.assertGreaterEqual(len(md_cells), 7)
+
+        all_src = []
+        for idx, cell in enumerate(code_cells):
+            src = "".join(cell.get("source", []))
+            all_src.append(src)
+            cleaned_lines = [
+                ln if not ln.lstrip().startswith(("!", "%")) else "pass"
+                for ln in src.splitlines()
+            ]
+            ast.parse("\n".join(cleaned_lines), filename=f"colab_run_cell_{idx}")
+
+        joined = "\n".join(all_src)
+        self.assertNotIn("YOUR_USERNAME/", joined)
+        self.assertIn("AUTO/Nulzor-3M", joined)
+
+    def test_tokenizer_config_cross_version_and_meta(self):
+        tok_cfg = json.loads((ROOT / "tokenizer" / "tokenizer_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(tok_cfg["tokenizer_class"], "PreTrainedTokenizerFast")
+        self.assertEqual(tok_cfg["model_max_length"], 1024)
+        self.assertTrue(tok_cfg["add_bos_token"])
+        self.assertEqual(tok_cfg["pad_token"], "<pad>")
+        self.assertEqual(tok_cfg["eos_token"], "<eos>")
+        self.assertEqual(tok_cfg["bos_token"], "<bos>")
+
+        meta = json.loads((ROOT / "tokenizer" / "nulzor_tokenizer_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(meta["digit_token_ids"]), 10)
+        self.assertEqual(meta["vocab_size"], 4096)
+
+    def test_license_consistency_and_schedule_invariants(self):
+        import tempfile
+
+        check_license_consistency("CC-BY-NC-SA-4.0", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            m_full = Path(tmp) / "manifest_full.json"
+            m_full.write_text(json.dumps({"license_mode": "full", "shards": [{"license": "cc-by-nc-sa-4.0"}]}))
+            check_license_consistency("CC-BY-NC-SA-4.0", m_full)
+            with self.assertRaises(RuntimeError):
+                check_license_consistency("Apache-2.0", m_full)
+
+            m_clean = Path(tmp) / "manifest_clean.json"
+            m_clean.write_text(json.dumps({"license_mode": "clean", "shards": [{"license": "apache-2.0"}]}))
+            check_license_consistency("Apache-2.0", m_clean)
+
+        sched = PhaseSchedule.from_total_steps(1000)
+        self.assertEqual(sched.phase3_end_step, 1000)
+        lrs = [get_phase_and_lr(s, sched)[1] for s in range(1000)]
+        self.assertTrue(all(0.0 < x <= 1.0 for x in lrs))
+        # Decay phase monotonically decreases or stays flat at min_lr_frac
+        decay_lrs = lrs[sched.phase1_end_step : sched.phase2_end_step]
+        self.assertGreaterEqual(decay_lrs[0], decay_lrs[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,14 @@ def export_shipped_model(
             src = tokenizer_dir / fname
             if src.exists():
                 shutil.copy2(src, export_dir / fname)
+        tok_cfg_path = export_dir / "tokenizer_config.json"
+        if tok_cfg_path.exists():
+            tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            tok_cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+            tok_cfg["model_max_length"] = 1024
+            tok_cfg["add_bos_token"] = True
+            tok_cfg.pop("backend", None)
+            tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
     return shipped_params
 
 
@@ -159,8 +167,8 @@ def resolve_hf_token() -> str:
     return tok
 
 
-def check_license_consistency(declared_license: str, manifest_path: Path) -> None:
-    if not manifest_path.exists():
+def check_license_consistency(declared_license: str, manifest_path: Optional[Path]) -> None:
+    if manifest_path is None or not manifest_path.exists():
         return
     manifest = json.loads(manifest_path.read_text())
     mode = manifest.get("license_mode", "full")
@@ -261,16 +269,27 @@ def build_staging_dir(
     shutil.copytree(repo_root / "modules", staging_dir / "modules", dirs_exist_ok=True)
 
     # Tokenizer files (prefer export_dir if copied there, else tokenizer_dir)
-    for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+    for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "nulzor_tokenizer_meta.json"):
         src = export_dir / fname if (export_dir / fname).exists() else tokenizer_dir / fname
         if src.exists():
             shutil.copy2(src, staging_dir / fname)
+
+    # Normalize tokenizer_config.json in staging so transformers 4.x and 5.x both load cleanly
+    tok_cfg_path = staging_dir / "tokenizer_config.json"
+    if tok_cfg_path.exists():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        tok_cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+        tok_cfg["model_max_length"] = 1024
+        tok_cfg["add_bos_token"] = True
+        tok_cfg.pop("backend", None)
+        tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
     # Records JSONs
     rec_dst = staging_dir / "records"
     rec_dst.mkdir(parents=True, exist_ok=True)
     for fname in (
         "eval_results.json",
+        "eval_smoke_results.json",
         "param_report.json",
         "training_config.json",
         "data_manifest.json",
@@ -293,7 +312,7 @@ def build_staging_dir(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repo-id", required=True, help="e.g. username/Nulzor-3M")
+    parser.add_argument("--repo-id", required=True, help="e.g. username/Nulzor-3M or AUTO/Nulzor-3M")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--export-dir", type=Path, default=Path("exported_nulzor_3m"))
     parser.add_argument("--tokenizer-dir", type=Path, default=Path("tokenizer"))
@@ -327,10 +346,22 @@ def main():
         from huggingface_hub import HfApi
 
         api = HfApi(token=token)
-        api.create_repo(repo_id=args.repo_id, repo_type="model", private=(not args.public), exist_ok=True)
-        api.upload_folder(folder_path=str(stage), repo_id=args.repo_id, repo_type="model")
-        cr = clean_room_verify(args.repo_id, token=token)
-        print(f"Published to {args.repo_id} (private={not args.public}) and clean-room verified:", cr)
+        repo_id = args.repo_id
+        if repo_id.startswith("AUTO/"):
+            username = api.whoami()["name"]
+            repo_id = f"{username}/{repo_id.split('/', 1)[1]}"
+        if repo_id.startswith("YOUR_USERNAME/"):
+            raise ValueError("Replace YOUR_USERNAME with your Hugging Face username (or use AUTO/Nulzor-3M).")
+
+        api.create_repo(repo_id=repo_id, repo_type="model", private=(not args.public), exist_ok=True)
+        if args.public:
+            if hasattr(api, "update_repo_settings"):
+                api.update_repo_settings(repo_id=repo_id, private=False, repo_type="model")
+            elif hasattr(api, "update_repo_visibility"):
+                api.update_repo_visibility(repo_id=repo_id, private=False, repo_type="model")
+        api.upload_folder(folder_path=str(stage), repo_id=repo_id, repo_type="model")
+        cr = clean_room_verify(repo_id, token=token)
+        print(f"Published to https://huggingface.co/{repo_id} (private={not args.public}) and clean-room verified:", cr)
 
 
 if __name__ == "__main__":

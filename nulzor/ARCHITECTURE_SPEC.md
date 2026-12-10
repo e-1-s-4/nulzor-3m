@@ -23,7 +23,7 @@ Normative restatement with explicit tensor shapes first. Every shipped module an
    - `bucket = ((prev_tok * 92821 + input_ids) % 1024)` where `doc_continue[t] == 1` else `(input_ids % 1024)` (zeroing `prev_valid_tok` at doc start)
    - `table: (1024, 16)` (`16,384`) -> `proj: Linear(16, 144, bias=False)` (`2,304`) => `18,688` params
 3. `+ Abacus(input_ids, doc_ids)`:
-   - Strictly causal within-doc digit-run counter `0..31` (capped at `31`, reset on non-digit or doc boundary), applied only where `is_digit[t]` is True.
+   - Vectorized strictly causal within-doc digit-run counter `0..31` (`cummax`-based segment resets, bit-exact with sequential `prev_run` reset on non-digit or doc boundary, capped at `31`), applied only where `is_digit[t]` is True.
    - `table: (32, 16)` (`512`) -> `proj: Linear(16, 144, bias=False)` (`2,304`) => `2,816` params
 4. `SmearGate(h, doc_continue)`:
    - `h_t = h_t + sigmoid(s) * h_{t-1} * doc_continue[t]`, `s: (144,)` init `-3.0` (`144` params)
@@ -83,14 +83,14 @@ Final head:
 
 - Projections (`bias=False`): `W_q: (144->144)`, `W_k: (144->48)`, `W_v: (144->48)`, `W_o: (144->144)`, `W_g_out: (144->144)` (`76,032`)
 - Value residual (after `W_v`, before cache):
-  - `l == 3`: `v += vres[6] * v0.view(B, T, 3, 48).mean(dim=-2)`, save `v3 = v`
+  - `l == 3`: `v += vres[6] * v0.reshape(B, T, 3, 48).mean(dim=-2)`, save `v3 = v`
   - `l == 7`: `v += vres[7] * v3`
 - QK-norm: `q = RMSNorm_q(q_heads)` (`48` params), `k = RMSNorm_k(k_head)` (`48` params); `q *= qk_gain` (`(3,)` init `5.0`, `3` params/layer -> `6` total)
 - CoPE (`W_cope: Linear(144, 3, bias=False)`, `432` params/layer -> `864` total):
   - `c_t = sigmoid(W_cope(x_t))` -> `(B, T, 3)`
   - `p_t = cumsum_within_doc(c_t)` in fp32 (reset to `0` at doc start; token at doc start has `p_t = c_t` or `0 + c_t` consistently between forward and decode cache)
   - Expand `k` `1->3` heads; apply partial RoPE (`dims[0:24]`, `theta=10000`) to `q` and expanded `k` using fractional `p_t`.
-- Attention: `F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask, is_causal=False)` where `mask` enforces causal lower triangle + doc block-diagonal + PAD key masking + optional SPAB logit bias (`bias_ij = pmi[hash(tok_j, tok_i)] * spab_scale[head]`).
+- Attention: `F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask, is_causal=False)` where `mask` applies optional SPAB logit bias (`bias_ij = pmi[hash(tok_j, tok_i)] * spab_scale[head]`) on valid positions and then fills disallowed positions (`~allow`: causal future, cross-doc, and PAD keys) with `-inf` so masked entries never leak.
 - XSA: `v_hat = F.normalize(v_exp, dim=-1, eps=1e-6)`, `z = y - (y * v_hat).sum(-1, keepdim=True) * v_hat`, `out = W_o(z * sigmoid(W_g_out(x)))`.
 
 ## 6. Training-Only Modules (0 Shipped Params)

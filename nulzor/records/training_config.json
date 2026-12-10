@@ -40,5 +40,6 @@
   "ckpt_every_steps": 200,
   "ckpt_every_mins": 15,
   "max_gpu_hours": 24,
-  "license_mode": "full"
+  "license_mode": "full",
+  "declared_weights_license": "CC-BY-NC-SA-4.0"
 }

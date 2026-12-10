@@ -115,6 +115,7 @@ class Decontaminator:
         return added
 
     def load_public_eval_benchmarks(self) -> None:
+        import sys
         from datasets import load_dataset
         from huggingface_hub import hf_hub_download
 
@@ -125,33 +126,50 @@ class Decontaminator:
                 None,
                 ["validation", "train"],
                 lambda ds: ((str(r.get("ctx", "")), r.get("endings", [])) for r in ds),
+                [],
             ),
             (
                 "ybisk/piqa",
                 None,
                 ["validation", "train"],
                 lambda ds: ((str(r.get("goal", "")), [str(r.get("sol1", "")), str(r.get("sol2", ""))]) for r in ds),
+                [("baber/piqa", None), ("lighteval/piqa", None)],
             ),
             (
                 "allenai/ai2_arc",
                 "ARC-Easy",
                 ["test", "validation", "train"],
                 lambda ds: ((str(r.get("question", "")), r.get("choices", {}).get("text", [])) for r in ds),
+                [],
             ),
             (
                 "allenai/ai2_arc",
                 "ARC-Challenge",
                 ["test", "validation", "train"],
                 lambda ds: ((str(r.get("question", "")), r.get("choices", {}).get("text", [])) for r in ds),
+                [],
             ),
         ]
-        for repo, cfg, splits, iter_fn in specs:
+        for repo, cfg, splits, iter_fn, fallbacks in specs:
             for sp in splits:
-                try:
-                    ds = load_dataset(repo, cfg, split=sp)
-                    self._add_context_and_completions(iter_fn(ds), f"{repo}/{cfg or ''}:{sp}")
-                except Exception:
-                    continue
+                loaded = False
+                candidates = [(repo, cfg, None), (repo, cfg, "refs/convert/parquet")] + [
+                    (fb_repo, fb_cfg, None) for fb_repo, fb_cfg in fallbacks
+                ]
+                for cand_repo, cand_cfg, rev in candidates:
+                    try:
+                        kw = {"revision": rev} if rev else {}
+                        ds = load_dataset(cand_repo, cand_cfg, split=sp, **kw)
+                        self._add_context_and_completions(iter_fn(ds), f"{cand_repo}/{cand_cfg or ''}:{sp}")
+                        loaded = True
+                        break
+                    except Exception:
+                        continue
+                if not loaded:
+                    print(
+                        f"Warning: could not load eval split {repo}/{cfg or ''}:{sp} for decontamination.",
+                        file=sys.stderr,
+                    )
 
         # AxiomicLabs/Arithmark-3.0
         try:
@@ -168,8 +186,8 @@ class Decontaminator:
                 for e in endings:
                     texts.append(f"{ctx} {e}")
             self.add_eval_texts(texts, "AxiomicLabs/Arithmark-3.0")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Warning: failed to load AxiomicLabs/Arithmark-3.0 for decontamination: {exc}", file=sys.stderr)
 
         # Local probe sets (ASDiv / SVAMP if reachable on HF)
         for repo, sp, fmt in [
@@ -179,7 +197,8 @@ class Decontaminator:
             try:
                 ds = load_dataset(repo, split=sp)
                 self.add_eval_texts((fmt(r) for r in ds), f"{repo}:{sp}")
-            except Exception:
+            except Exception as exc:
+                print(f"Warning: could not load {repo}:{sp} for decontamination: {exc}", file=sys.stderr)
                 continue
 
     def is_contaminated(self, text: str, is_synthetic_arith: bool = False) -> Tuple[bool, int]:

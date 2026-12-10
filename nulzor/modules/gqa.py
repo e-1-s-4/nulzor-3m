@@ -177,8 +177,14 @@ class GatedGQA(nn.Module):
         allow = causal_ok.unsqueeze(0) & same_doc  # (B, T, T_k)
 
         if attention_mask is not None:
-            # attention_mask: (B, T_k) with 1=valid, 0=PAD
-            key_valid = attention_mask[:, :T_k].bool().unsqueeze(1)  # (B, 1, T_k)
+            # attention_mask: (B, T_k_or_more) with 1=valid, 0=PAD
+            if attention_mask.shape[1] >= T_k:
+                key_valid = attention_mask[:, :T_k].bool().unsqueeze(1)
+            else:
+                pad_extra = torch.ones(
+                    (B, T_k - attention_mask.shape[1]), dtype=torch.bool, device=x.device
+                )
+                key_valid = torch.cat([attention_mask.bool(), pad_extra], dim=1).unsqueeze(1)
             allow = allow & key_valid
             # Ensure query position itself isn't all-masked (which causes NaN softmax on PAD queries)
             diag_idx = torch.arange(T, device=x.device)
@@ -186,11 +192,12 @@ class GatedGQA(nn.Module):
 
         neg_inf = torch.finfo(q_rot.dtype).min
         attn_bias = torch.zeros((B, H_q, T, T_k), dtype=q_rot.dtype, device=x.device)
-        attn_bias = attn_bias.masked_fill(~allow.unsqueeze(1), neg_inf)
 
         if self.spab_scale is not None and spab_bias_fn is not None and tok_all is not None and input_ids is not None:
             raw_spab = spab_bias_fn(tok_all, input_ids, allow)  # (B, T, T_k)
             attn_bias = attn_bias + raw_spab.unsqueeze(1).to(q_rot.dtype) * self.spab_scale.view(1, H_q, 1, 1).to(q_rot.dtype)
+
+        attn_bias = attn_bias.masked_fill(~allow.unsqueeze(1), neg_inf)
 
         y = F.scaled_dot_product_attention(
             q_rot, k_rot, v_exp_all, attn_mask=attn_bias, is_causal=False

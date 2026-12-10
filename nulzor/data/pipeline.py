@@ -115,17 +115,34 @@ def pack_documents_to_rows(
     return arr, doc_starts
 
 
-def stream_source_docs(src: DataSourceSpec, seed: int = 42) -> Iterator[str]:
+def stream_source_docs(src: DataSourceSpec, seed: int = 42, max_retries: int = 4) -> Iterator[str]:
     if src.is_synthetic_arith:
         yield from generate_verified_arithmetic_docs(seed=seed, count=100_000_000)
         return
+    import time
     from datasets import load_dataset
 
-    ds = load_dataset(src.repo_id, src.config, split=src.split, streaming=True)
-    for row in ds:
-        txt = src.extract_text(row)
-        if txt:
-            yield txt
+    yielded = 0
+    for attempt in range(max_retries):
+        try:
+            ds = load_dataset(src.repo_id, src.config, split=src.split, streaming=True)
+            if yielded > 0:
+                ds = ds.skip(yielded)
+            for row in ds:
+                yielded += 1
+                txt = src.extract_text(row)
+                if txt:
+                    yield txt
+            return
+        except Exception as exc:
+            if attempt == max_retries - 1:
+                raise RuntimeError(f"HF stream failed for {src.repo_id} ({src.config}/{src.split}): {exc}") from exc
+            wait_s = min(30.0, 2.0 ** (attempt + 1))
+            print(
+                f"Warning: transient stream error on {src.repo_id} (attempt {attempt + 1}/{max_retries}): {exc}; retrying in {wait_s:.0f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(wait_s)
 
 
 def build_shards(
@@ -159,6 +176,10 @@ def build_shards(
     for phase in ("stable", "decay"):
         phase_dir = shard_dir / phase
         phase_dir.mkdir(parents=True, exist_ok=True)
+        # Clear stale shards from previous presets/runs so ShardStream only sees current shards
+        for old_f in list(phase_dir.glob("*.bin")) + list(phase_dir.glob("*.bin.meta.json")):
+            old_f.unlink(missing_ok=True)
+
         sources = get_phase_sources(phase, license_mode=license_mode)
         phase_target = plan["phases"][phase]["tokens"]
 
@@ -248,11 +269,15 @@ def build_shards(
             output_dir=records_dir,
         )
 
+    total_rows = sum(int(s["rows"]) for s in manifest_shards)
+    total_packed_tokens = sum(int(s["tokens"]) for s in manifest_shards)
     manifest = {
         "preset": preset,
         "license_mode": license_mode,
         "declared_weights_license": plan["declared_weights_license"],
         "tokenizer_sha256": tok_hash,
+        "total_rows": total_rows,
+        "total_packed_tokens": total_packed_tokens,
         "actual_tokens_by_source": actual_tokens_by_source,
         "shards": manifest_shards,
     }

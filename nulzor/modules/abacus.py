@@ -41,27 +41,41 @@ class AbacusEmbedding(nn.Module):
         Added at digit tokens only; non-digit tokens and doc boundaries reset counter to 0.
         """
         B, T = input_ids.shape
+        if T == 0:
+            empty = torch.zeros((B, 0, self.proj.out_features), dtype=self.proj.weight.dtype, device=input_ids.device)
+            next_run = (
+                prev_run.clone()
+                if prev_run is not None
+                else torch.zeros((B,), dtype=torch.long, device=input_ids.device)
+            )
+            return empty, next_run
+
         is_digit = self.digit_lut[input_ids.clamp(min=0, max=self.digit_lut.numel() - 1)]
         cont = doc_continue.bool()
 
-        run_pos = torch.zeros((B, T), dtype=torch.long, device=input_ids.device)
-        cur_run = (
-            prev_run.clone()
-            if prev_run is not None
-            else torch.zeros((B,), dtype=torch.long, device=input_ids.device)
-        )
+        # Vectorized within-doc digit-run index (matches sequential causal counter bit-for-bit):
+        # A digit run continues from t-1 -> t iff is_digit[t] & cont[t] & is_digit[t-1].
+        valid_cont = is_digit & cont
+        continues_prev = torch.zeros_like(is_digit)
+        if T > 1:
+            continues_prev[:, 1:] = valid_cont[:, 1:] & is_digit[:, :-1]
 
-        # Sequential over T only for integer run lengths (fast tensor ops, exact causality & doc reset)
-        for t in range(T):
-            c_t = cont[:, t]
-            d_t = is_digit[:, t]
-            # If continuing in doc and previous token was digit, cur_run already holds next index;
-            # at doc boundary (not c_t), reset cur_run to 0 before indexing.
-            cur_run = torch.where(c_t, cur_run, torch.zeros_like(cur_run))
-            idx_t = cur_run.clamp(max=self.max_run - 1)
-            run_pos[:, t] = idx_t
-            cur_run = torch.where(d_t, (cur_run + 1).clamp(max=self.max_run - 1), torch.zeros_like(cur_run))
+        idx = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
+        last_break = torch.cummax(torch.where(~continues_prev, idx, torch.zeros_like(idx)), dim=1).values
+        run_pos = idx - last_break
+
+        if prev_run is not None:
+            unbroken = torch.cumprod(valid_cont.long(), dim=1)
+            run_pos = run_pos + prev_run.view(B, 1).to(run_pos.dtype) * unbroken
+
+        run_pos = run_pos.clamp(max=self.max_run - 1)
+        cur_run = torch.where(
+            is_digit[:, -1],
+            (run_pos[:, -1] + 1).clamp(max=self.max_run - 1),
+            torch.zeros((B,), dtype=torch.long, device=input_ids.device),
+        )
 
         emb = self.proj(self.table(run_pos))
         emb = emb * is_digit.unsqueeze(-1).to(emb.dtype)
         return emb, cur_run.detach()
+

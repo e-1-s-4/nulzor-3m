@@ -220,18 +220,40 @@ export const OverviewSection: React.FC<Props> = ({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {milestoneEntries.map(([id, m]) => {
-                const isDoneLocal = m.status === 'completed_static';
+                const isDoneCpu = m.status === 'completed_cpu' || m.status === 'completed_static' || m.status === 'unit_tested';
+                const isCpuPassedPendingT4 = m.status === 'cpu_passed_pending_t4' || m.status === 'unit_tested_pending_full_run';
                 const isImpl = m.status.startsWith('implemented');
+                const badgeClass = isDoneCpu
+                  ? 'text-emerald-700'
+                  : isCpuPassedPendingT4
+                  ? 'text-blue-700'
+                  : isImpl
+                  ? 'text-blue-700'
+                  : 'text-amber-700';
+                const label =
+                  m.status === 'completed_cpu'
+                    ? 'Completed (CPU)'
+                    : m.status === 'unit_tested'
+                    ? 'Unit-Tested (CPU)'
+                    : m.status === 'cpu_passed_pending_t4'
+                    ? 'CPU Passed · Pending T4'
+                    : m.status === 'unit_tested_pending_full_run'
+                    ? 'Unit-Tested · Pending T4 Run'
+                    : isImpl
+                    ? 'Implemented'
+                    : 'Pending T4 GPU';
                 return (
                   <tr key={id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-6 font-mono font-semibold text-slate-900 whitespace-nowrap">{id}</td>
                     <td className="py-3 px-4 font-medium text-slate-900">{m.name}</td>
                     <td className="py-3 px-4 whitespace-nowrap">
-                      <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                        isDoneLocal ? 'text-emerald-700' : isImpl ? 'text-blue-700' : 'text-amber-700'
-                      }`}>
-                        {isDoneLocal ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
-                        {isDoneLocal ? 'Completed (Static)' : isImpl ? 'Implemented' : 'Pending T4 GPU'}
+                      <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${badgeClass}`}>
+                        {isDoneCpu || isCpuPassedPendingT4 ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5" />
+                        )}
+                        {label}
                       </span>
                     </td>
                     <td className="py-3 px-6 text-slate-600 text-xs leading-relaxed">{m.verification}</td>

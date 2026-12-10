@@ -44,14 +44,17 @@ class DataSourceSpec:
             sol = str(row.get("solution", "")).strip()
             return f"Problem: {prob}\nSolution: {sol}" if prob and sol else ""
         if self.name == "webinstruct_sub":
-            q = str(row.get("question", "")).strip()
-            a = str(row.get("answer", "")).strip()
+            q = str(row.get("question") or row.get("instruction") or "").strip()
+            a = str(row.get("answer") or row.get("output") or "").strip()
             return f"{q}\n{a}" if q and a else ""
         if self.name == "megascience":
-            q = str(row.get("question", "")).strip()
-            a = str(row.get("answer", "")).strip()
+            q = str(row.get("question") or row.get("problem") or "").strip()
+            a = str(row.get("answer") or row.get("reference_answer") or row.get("solution") or "").strip()
             return f"Question: {q}\nAnswer: {a}" if q and a else ""
-        return str(row.get(self.text_field, "")).strip()
+        val = row.get(self.text_field)
+        if val is None:
+            val = row.get("text") or row.get("content") or ""
+        return str(val).strip()
 
 
 PRESETS: Dict[str, int] = {

@@ -68,6 +68,16 @@ def train_from_iterator(
     )
     fast.save_pretrained(str(output_dir))
 
+    # Normalize tokenizer_config.json for cross-version compatibility (transformers 4.x & 5.x)
+    tok_cfg_path = output_dir / "tokenizer_config.json"
+    if tok_cfg_path.exists():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        tok_cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+        tok_cfg["model_max_length"] = 1024
+        tok_cfg["add_bos_token"] = True
+        tok_cfg.pop("backend", None)
+        tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
+
     # Write explicit digit verification & metadata
     check = verify_digit_isolation(fast)
     if not check["ok"]:
@@ -90,6 +100,8 @@ def train_from_iterator(
 
 
 def stream_stable_sample(num_docs: int = 400_000) -> Iterator[str]:
+    import sys
+    import time
     from datasets import load_dataset
     from data.mix import get_phase_sources
 
@@ -99,16 +111,27 @@ def stream_stable_sample(num_docs: int = 400_000) -> Iterator[str]:
     for src in sources:
         if yielded >= num_docs:
             break
-        ds = load_dataset(src.repo_id, src.config, split=src.split, streaming=True)
-        count = 0
-        for row in ds:
-            txt = src.extract_text(row)
-            if txt:
-                yield txt
-                count += 1
-                yielded += 1
-            if count >= per_source or yielded >= num_docs:
+        for attempt in range(3):
+            try:
+                ds = load_dataset(src.repo_id, src.config, split=src.split, streaming=True)
+                count = 0
+                for row in ds:
+                    txt = src.extract_text(row)
+                    if txt:
+                        yield txt
+                        count += 1
+                        yielded += 1
+                    if count >= per_source or yielded >= num_docs:
+                        break
                 break
+            except Exception as exc:
+                if attempt == 2:
+                    print(
+                        f"Warning: skipping tokenizer sample source {src.repo_id} after 3 attempts: {exc}",
+                        file=sys.stderr,
+                    )
+                else:
+                    time.sleep(2.0 * (attempt + 1))
 
 
 def main():

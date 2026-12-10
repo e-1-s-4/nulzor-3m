@@ -139,48 +139,81 @@ def atomic_torch_save(payload: Dict[str, Any], target_path: Path) -> None:
 
 
 class ShardStream:
-    """Deterministic uint16 packed-row shard reader with exact token offset resume."""
+    """Deterministic memmap uint16 packed-row shard reader with epoch-level cross-source mixing and exact resume."""
 
     def __init__(self, shard_files: List[Path], ctx: int = 1024, seed: int = 42):
         self.shard_files = sorted(shard_files)
         self.ctx = ctx
-        self.seed = seed
-        self.shard_idx = 0
-        self.row_offset = 0
+        self.seed = int(seed)
+        self.epoch = 0
+        self.cursor = 0
         self.tokens_consumed = 0
+
+        self._mmaps: List[np.ndarray] = []
+        shard_ids: List[np.ndarray] = []
+        local_rows: List[np.ndarray] = []
+        for idx, spath in enumerate(self.shard_files):
+            n_items = spath.stat().st_size // 2  # uint16 = 2 bytes
+            n_rows = n_items // self.ctx
+            if n_rows <= 0:
+                continue
+            mm = np.memmap(spath, dtype=np.uint16, mode="r", shape=(n_rows, self.ctx))
+            mm_idx = len(self._mmaps)
+            self._mmaps.append(mm)
+            shard_ids.append(np.full(n_rows, mm_idx, dtype=np.int32))
+            local_rows.append(np.arange(n_rows, dtype=np.int32))
+
+        self._all_shard_ids = np.concatenate(shard_ids) if shard_ids else np.zeros(0, dtype=np.int32)
+        self._all_local_rows = np.concatenate(local_rows) if local_rows else np.zeros(0, dtype=np.int32)
+        self.total_rows = int(self._all_shard_ids.size)
+        self._perm = self._build_perm(self.epoch)
+
+    def _build_perm(self, epoch: int) -> np.ndarray:
+        if self.total_rows == 0:
+            return np.zeros(0, dtype=np.int64)
+        rng = np.random.Generator(np.random.PCG64(self.seed + int(epoch)))
+        return rng.permutation(self.total_rows)
 
     def state_dict(self) -> Dict[str, Any]:
         return {
-            "shard_idx": self.shard_idx,
-            "row_offset": self.row_offset,
+            "epoch": self.epoch,
+            "cursor": self.cursor,
             "tokens_consumed": self.tokens_consumed,
         }
 
     def load_state_dict(self, st: Dict[str, Any]) -> None:
-        self.shard_idx = int(st["shard_idx"])
-        self.row_offset = int(st["row_offset"])
-        self.tokens_consumed = int(st["tokens_consumed"])
+        if "epoch" in st and "cursor" in st:
+            self.epoch = int(st["epoch"])
+            self.cursor = int(st["cursor"])
+            self.tokens_consumed = int(st["tokens_consumed"])
+            self._perm = self._build_perm(self.epoch)
+        else:
+            # Backward-compatible fallback for legacy checkpoints
+            self.epoch = 0
+            self.tokens_consumed = int(st.get("tokens_consumed", 0))
+            self.cursor = (self.tokens_consumed // self.ctx) % max(1, self.total_rows)
+            self._perm = self._build_perm(self.epoch)
 
     def next_batch(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        if not self.shard_files:
-            raise RuntimeError("No shard files available.")
+        if self.total_rows == 0:
+            raise RuntimeError("No valid shard rows available.")
         rows_collected = []
-        while len(rows_collected) < batch_size:
-            spath = self.shard_files[self.shard_idx % len(self.shard_files)]
-            arr = np.fromfile(spath, dtype=np.uint16)
-            n_rows = len(arr) // self.ctx
-            if n_rows == 0:
-                self.shard_idx += 1
-                self.row_offset = 0
-                continue
-            arr = arr[: n_rows * self.ctx].reshape(n_rows, self.ctx)
-            take = min(batch_size - len(rows_collected), n_rows - self.row_offset)
-            rows_collected.append(arr[self.row_offset : self.row_offset + take])
-            self.row_offset += take
-            if self.row_offset >= n_rows:
-                self.shard_idx += 1
-                self.row_offset = 0
-        batch_np = np.concatenate(rows_collected, axis=0).astype(np.int64)
+        remaining = batch_size
+        while remaining > 0:
+            if self.cursor >= self.total_rows:
+                self.epoch += 1
+                self.cursor = 0
+                self._perm = self._build_perm(self.epoch)
+            take = min(remaining, self.total_rows - self.cursor)
+            idx_slice = self._perm[self.cursor : self.cursor + take]
+            sids = self._all_shard_ids[idx_slice]
+            rids = self._all_local_rows[idx_slice]
+            for s_id, r_id in zip(sids, rids):
+                rows_collected.append(self._mmaps[int(s_id)][int(r_id)])
+            self.cursor += take
+            remaining -= take
+
+        batch_np = np.stack(rows_collected, axis=0).astype(np.int64)
         self.tokens_consumed += int(batch_np.size)
         return torch.from_numpy(batch_np).to(device, non_blocking=True)
 
@@ -230,15 +263,12 @@ def grad_scaler_step(
 ) -> Tuple[bool, float]:
     """
     Consistent AMP step across BOTH Muon and AdamW (Test 7):
-    unscale both -> clip -> step both only if finite -> single update().
+    unscale both -> check non-finite before clipping -> clip -> step both only if finite -> single update().
     """
     scaler.unscale_(opt_muon)
     scaler.unscale_(opt_adamw)
-    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item())
 
-    # Let scaler.step check inf/nan on both optimizers consistently
     if scaler.is_enabled():
-        # Check infs/nans across all grads manually first so neither optimizer steps if ANY inf exists
         has_nonfinite = False
         for p in model.parameters():
             if p.grad is not None and not torch.isfinite(p.grad).all():
@@ -246,7 +276,13 @@ def grad_scaler_step(
                 break
         if has_nonfinite:
             scaler.update()
-            return False, grad_norm
+            return False, float("inf")
+
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item())
+    if not math.isfinite(grad_norm):
+        if scaler.is_enabled():
+            scaler.update()
+        return False, grad_norm
 
     scaler.step(opt_muon)
     scaler.step(opt_adamw)
@@ -258,14 +294,14 @@ def run_feasibility_benchmark(args) -> Dict[str, Any]:
     """M5 T4 feasibility benchmark: measures eager vs torch.compile, peak VRAM, checkpoint time, ETA."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda" and args.precision == "fp16"
+    accum_bench = max(1, min(args.grad_accum, 8))
 
     results = {}
     for use_compile in ([False, True] if args.test_compile else [False]):
         cfg = NulzorConfig(use_mtp=True, use_spab=False, gdn_chunk_size=args.gdn_chunk)
-        model = NulzorForCausalLM(cfg).to(device)
-        assert model.count_shipped_params() == 2_995_326
-        if use_compile and hasattr(torch, "compile"):
-            model = torch.compile(model, mode="default")
+        raw_model = NulzorForCausalLM(cfg).to(device)
+        assert raw_model.count_shipped_params() == 2_995_326
+        model = torch.compile(raw_model, mode="default") if (use_compile and hasattr(torch, "compile")) else raw_model
 
         opt_muon, opt_adamw = build_optimizers(model, args.lr_muon, args.lr_adamw)
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -274,30 +310,32 @@ def run_feasibility_benchmark(args) -> Dict[str, Any]:
             torch.cuda.reset_peak_memory_stats(device)
 
         x = torch.randint(3, cfg.vocab_size, (args.micro_batch, cfg.max_position_embeddings), device=device)
-        # Warmup
-        for _ in range(3):
+        # Warmup (includes compile tracing when enabled)
+        for _ in range(2):
             opt_muon.zero_grad(set_to_none=True)
             opt_adamw.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model(x, labels=x)
-            scaler.scale(out.loss).backward()
+            for _ in range(accum_bench):
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    out = model(x, labels=x)
+                scaler.scale(out.loss / accum_bench).backward()
             grad_scaler_step(scaler, opt_muon, opt_adamw, model)
 
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        n_iters = 10
-        for _ in range(n_iters):
+        n_steps = 4
+        for _ in range(n_steps):
             opt_muon.zero_grad(set_to_none=True)
             opt_adamw.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model(x, labels=x)
-            scaler.scale(out.loss).backward()
+            for _ in range(accum_bench):
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    out = model(x, labels=x)
+                scaler.scale(out.loss / accum_bench).backward()
             grad_scaler_step(scaler, opt_muon, opt_adamw, model)
         if device.type == "cuda":
             torch.cuda.synchronize()
         dt = time.perf_counter() - t0
-        toks = n_iters * args.micro_batch * cfg.max_position_embeddings
+        toks = n_steps * accum_bench * args.micro_batch * cfg.max_position_embeddings
         tok_s = toks / max(1e-6, dt)
         peak_alloc_mb = (
             torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
@@ -309,7 +347,7 @@ def run_feasibility_benchmark(args) -> Dict[str, Any]:
         # Checkpoint timing
         t_ck0 = time.perf_counter()
         tmp_ck = Path(args.checkpoint_dir) / "_bench_ckpt.pt"
-        atomic_torch_save({"model": model.state_dict()}, tmp_ck)
+        atomic_torch_save({"model": raw_model.state_dict()}, tmp_ck)
         ckpt_sec = time.perf_counter() - t_ck0
         tmp_ck.unlink(missing_ok=True)
 
@@ -326,8 +364,9 @@ def run_feasibility_benchmark(args) -> Dict[str, Any]:
             },
         }
 
-    # Apply preset rule
-    best_tok_s = max(v["tok_per_sec"] for v in results.values())
+    # Apply preset & compile selection rule
+    best_mode, best_metrics = max(results.items(), key=lambda kv: kv[1]["tok_per_sec"])
+    best_tok_s = best_metrics["tok_per_sec"]
     selected_preset = None
     for cand in ("colab", "colab-fast", "colab-fast-500m"):
         eta_h = (PRESETS[cand] / max(1.0, best_tok_s)) / 3600.0
@@ -339,8 +378,11 @@ def run_feasibility_benchmark(args) -> Dict[str, Any]:
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "micro_batch": args.micro_batch,
         "grad_accum": args.grad_accum,
+        "bench_accum": accum_bench,
         "max_gpu_hours": args.max_gpu_hours,
         "benchmarks": results,
+        "recommended_mode": best_mode,
+        "recommended_compile": best_mode == "compile_default",
         "selected_preset": selected_preset,
         "h2_gate_triggered": selected_preset is None,
     }
@@ -362,6 +404,36 @@ def train(args) -> None:
         total_steps, warmup_max=args.warmup_max, min_lr_frac=args.min_lr_frac
     )
 
+    ckpt_dir = Path(args.checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    records_dir = Path(args.records_dir)
+    records_dir.mkdir(parents=True, exist_ok=True)
+
+    # Warn if shards were generated for a different preset
+    manifest_path = records_dir / "data_manifest.json"
+    if manifest_path.exists() and args.token_budget is None:
+        try:
+            dm = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if dm.get("preset") and dm.get("preset") != args.preset:
+                print(
+                    f"Warning: data_manifest.json was built for preset={dm['preset']!r}, "
+                    f"but train.py was invoked with preset={args.preset!r}.",
+                    file=sys.stderr,
+                )
+        except Exception:
+            pass
+
+    # Resolve SPAB table (backup into ckpt_dir so Colab Drive resume never loses it)
+    spab_path = Path(args.spab_table) if args.spab_table else None
+    ckpt_spab_backup = ckpt_dir / "spab_table_fp16.pt"
+    if spab_path is not None and spab_path.exists():
+        if spab_path.resolve() != ckpt_spab_backup.resolve() and not ckpt_spab_backup.exists():
+            import shutil
+
+            shutil.copy2(spab_path, ckpt_spab_backup)
+    elif ckpt_spab_backup.exists():
+        spab_path = ckpt_spab_backup
+
     tok_dir = Path(args.tokenizer_dir) if args.tokenizer_dir else None
     digit_ids = resolve_digit_token_ids(tok_dir)
     cfg = NulzorConfig(
@@ -369,18 +441,24 @@ def train(args) -> None:
         digit_token_ids=digit_ids,
         use_mtp=True,
         mtp_weight=args.mtp_weight,
-        use_spab=(args.spab_table is not None and Path(args.spab_table).exists()),
+        use_spab=(spab_path is not None and spab_path.exists()),
         gdn_decay_bias=args.gdn_decay_bias,
     )
-    model = NulzorForCausalLM(cfg).to(device)
-    shipped_count = model.count_shipped_params()
+    raw_model = NulzorForCausalLM(cfg).to(device)
+    shipped_count = raw_model.count_shipped_params()
     assert shipped_count < 3_000_000, f"Param budget violated: {shipped_count}"
     if not cfg.gdn_decay_bias:
         assert shipped_count == 2_995_326, f"INV-01 exact count mismatch: {shipped_count}"
 
-    if cfg.use_spab and args.spab_table is not None:
-        spab_tbl = torch.load(args.spab_table, map_location=device, weights_only=True)
-        model.attach_spab(SPABBiasLookup(spab_tbl, window=cfg.spab_window).to(device))
+    if cfg.use_spab and spab_path is not None and spab_path.exists():
+        spab_tbl = torch.load(spab_path, map_location=device, weights_only=True)
+        raw_model.attach_spab(SPABBiasLookup(spab_tbl, window=cfg.spab_window).to(device))
+
+    model = (
+        torch.compile(raw_model, mode="default")
+        if getattr(args, "compile", False) and hasattr(torch, "compile")
+        else raw_model
+    )
 
     opt_muon, opt_adamw = build_optimizers(model, args.lr_muon, args.lr_adamw)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -396,11 +474,6 @@ def train(args) -> None:
     stable_stream = ShardStream(stable_shards, ctx=cfg.max_position_embeddings, seed=args.seed)
     decay_stream = ShardStream(decay_shards, ctx=cfg.max_position_embeddings, seed=args.seed + 1)
 
-    ckpt_dir = Path(args.checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    records_dir = Path(args.records_dir)
-    records_dir.mkdir(parents=True, exist_ok=True)
-
     start_step = 0
     lr_scale_fallback = 1.0
     divergence_count = 0
@@ -410,7 +483,7 @@ def train(args) -> None:
     resume_path = Path(args.resume_from) if args.resume_from else (ckpt_dir / "latest.pt")
     if resume_path.exists():
         ck = torch.load(resume_path, map_location=device, weights_only=False)
-        model.load_state_dict(ck["model"])
+        raw_model.load_state_dict(ck["model"])
         opt_muon.load_state_dict(ck["opt_muon"])
         opt_adamw.load_state_dict(ck["opt_adamw"])
         scaler.load_state_dict(ck["scaler"])
@@ -421,7 +494,7 @@ def train(args) -> None:
         lr_scale_fallback = float(ck.get("lr_scale_fallback", 1.0))
         divergence_count = int(ck.get("divergence_count", 0))
         last_good_ckpt = resume_path
-        print(f"Resumed cleanly from {resume_path} at step {start_step}")
+        print(f"Resumed cleanly from {resume_path} at step {start_step}/{sched.total_steps}")
 
     def save_checkpoint(step: int, phase: str, tag: Optional[str] = None):
         nonlocal last_good_ckpt
@@ -429,7 +502,7 @@ def train(args) -> None:
             "step": step,
             "phase": phase,
             "token_offset": stable_stream.tokens_consumed + decay_stream.tokens_consumed,
-            "model": model.state_dict(),
+            "model": raw_model.state_dict(),
             "opt_muon": opt_muon.state_dict(),
             "opt_adamw": opt_adamw.state_dict(),
             "scaler": scaler.state_dict(),
@@ -438,7 +511,7 @@ def train(args) -> None:
             "rng": capture_rng_states(),
             "lr_scale_fallback": lr_scale_fallback,
             "divergence_count": divergence_count,
-            "config": cfg.to_dict(),
+            "config": raw_model.config.to_dict(),
             "seed": args.seed,
             "versions": {"torch": torch.__version__, "python": sys.version.split()[0]},
         }
@@ -471,9 +544,11 @@ def train(args) -> None:
     step = start_step
     while step < sched.total_steps:
         if stop_requested:
-            phase_cur, _ = get_phase_and_lr(step, sched)
-            save_checkpoint(max(0, step - 1), phase_cur)
-            print("Saved emergency SIGTERM checkpoint and exiting cleanly.")
+            if step > 0:
+                last_done = step - 1
+                phase_cur, _ = get_phase_and_lr(last_done, sched)
+                save_checkpoint(last_done, phase_cur)
+                print(f"Saved emergency SIGTERM checkpoint at completed step {last_done} and exiting cleanly.")
             return
 
         phase, lr_mult = get_phase_and_lr(step, sched)
@@ -487,19 +562,21 @@ def train(args) -> None:
                 teacher_cfg = NulzorConfig(**p2_ck["config"])
                 teacher_model = NulzorForCausalLM(teacher_cfg).to(device)
                 teacher_model.load_state_dict(p2_ck["model"])
-                if teacher_cfg.use_spab and args.spab_table is not None and Path(args.spab_table).exists():
-                    spab_tbl_t = torch.load(args.spab_table, map_location=device, weights_only=True)
+                if teacher_cfg.use_spab and spab_path is not None and spab_path.exists():
+                    spab_tbl_t = torch.load(spab_path, map_location=device, weights_only=True)
                     teacher_model.attach_spab(SPABBiasLookup(spab_tbl_t, window=teacher_cfg.spab_window).to(device))
+                elif teacher_cfg.use_spab:
+                    print("Warning: spab_table_fp16.pt missing during Phase 3 teacher load; distilling without SPAB.", file=sys.stderr)
                 teacher_model.eval()
             else:
-                teacher_model = copy.deepcopy(model).eval()
+                teacher_model = copy.deepcopy(raw_model).eval()
             for p in teacher_model.parameters():
                 p.requires_grad_(False)
             # Student disables SPAB & MTP-2 (INV-01/Sec 10)
-            model.config.use_spab = False
-            model.config.use_mtp = False
-            model.config.mtp_weight = 0.0
-            model.spab_table = None
+            raw_model.config.use_spab = False
+            raw_model.config.use_mtp = False
+            raw_model.config.mtp_weight = 0.0
+            raw_model.spab_table = None
 
         opt_muon.zero_grad(set_to_none=True)
         opt_adamw.zero_grad(set_to_none=True)
@@ -533,33 +610,45 @@ def train(args) -> None:
             if divergence_count >= 2 or last_good_ckpt is None:
                 raise RuntimeError(f"Training diverged twice at step {step} (loss={accum_loss}). Halting.")
             ck = torch.load(last_good_ckpt, map_location=device, weights_only=False)
-            model.load_state_dict(ck["model"])
+            raw_model.load_state_dict(ck["model"])
             opt_muon.load_state_dict(ck["opt_muon"])
             opt_adamw.load_state_dict(ck["opt_adamw"])
             scaler.load_state_dict(ck["scaler"])
             stable_stream.load_state_dict(ck["stable_stream"])
             decay_stream.load_state_dict(ck["decay_stream"])
             restore_rng_states(ck["rng"])
+            ck_cfg = ck.get("config", {})
+            raw_model.config.use_spab = bool(ck_cfg.get("use_spab", cfg.use_spab))
+            raw_model.config.use_mtp = bool(ck_cfg.get("use_mtp", cfg.use_mtp))
+            raw_model.config.mtp_weight = float(ck_cfg.get("mtp_weight", cfg.mtp_weight))
+            if ck.get("phase") != "phase3_distill":
+                teacher_model = None
             lr_scale_fallback *= 0.5
             step = int(ck["step"]) + 1
-            print(f"Divergence detected at step {step}; rolled back and halved LR (scale={lr_scale_fallback}).")
+            print(f"Divergence detected; rolled back to step {step} and halved LR (scale={lr_scale_fallback}).")
             continue
 
         stepped, grad_norm = grad_scaler_step(scaler, opt_muon, opt_adamw, model, max_grad_norm=1.0)
         recent_losses.append(accum_loss)
         dt_step = time.perf_counter() - t_step0
-        tok_s = (args.micro_batch * args.grad_accum * cfg.max_position_embeddings) / max(1e-6, dt_step)
+        step_toks = args.micro_batch * args.grad_accum * cfg.max_position_embeddings
+        tok_s = step_toks / max(1e-6, dt_step)
 
         if step % 50 == 0 or step == sched.total_steps - 1:
             vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
+            rem_steps = max(0, sched.total_steps - 1 - step)
+            eta_hours = (rem_steps * dt_step) / 3600.0
             rec = {
                 "step": step,
+                "total_steps": sched.total_steps,
+                "progress_pct": round(100.0 * (step + 1) / sched.total_steps, 2),
                 "phase": phase,
                 "loss": round(accum_loss, 5),
                 "bpb": round(accum_loss / math.log(2.0), 5),
-                "grad_norm": round(grad_norm, 4),
+                "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
                 "lr_mult": round(lr_mult * lr_scale_fallback, 5),
                 "tok_per_sec": round(tok_s, 1),
+                "eta_hours": round(eta_hours, 2),
                 "peak_vram_mb": round(vram_mb, 1),
                 "stepped": stepped,
                 "tokens_total": stable_stream.tokens_consumed + decay_stream.tokens_consumed,
@@ -571,10 +660,13 @@ def train(args) -> None:
         # Phase boundary checkpoints (permanent)
         if step == sched.phase1_end_step - 1:
             save_checkpoint(step, phase, tag="p1_end")
+            last_ckpt_time = time.time()
         elif step == sched.phase2_end_step - 1:
             save_checkpoint(step, phase, tag="p2_end")
+            last_ckpt_time = time.time()
         elif step == sched.phase3_end_step - 1:
             save_checkpoint(step, phase, tag="p3_end")
+            last_ckpt_time = time.time()
         elif (step + 1) % args.ckpt_every_steps == 0 or (time.time() - last_ckpt_time) >= args.ckpt_every_mins * 60:
             save_checkpoint(step, phase)
             last_ckpt_time = time.time()
@@ -584,7 +676,7 @@ def train(args) -> None:
     # Export clean raw Phase-3 endpoint (INV-01 / INV-02: no EMA/SWA/merge)
     export_dir = Path(args.export_dir)
     shipped = export_shipped_model(
-        model,
+        raw_model,
         export_dir=export_dir,
         repo_root=Path(__file__).resolve().parent,
         tokenizer_dir=tok_dir,
@@ -612,6 +704,7 @@ def parse_args():
     p.add_argument("--ckpt-every-mins", type=int, default=15)
     p.add_argument("--max-gpu-hours", type=float, default=24.0)
     p.add_argument("--gdn-decay-bias", action="store_true", default=False)
+    p.add_argument("--compile", action="store_true", default=False)
     p.add_argument("--tokenizer-dir", default="tokenizer")
     p.add_argument("--shard-dir", default="data/shards")
     p.add_argument("--spab-table", default="records/spab_table_fp16.pt")

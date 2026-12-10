@@ -101,6 +101,7 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--records-dir", type=Path, default=Path("records"))
     parser.add_argument("--limit", type=int, default=None, help="Set e.g. 100 for smoke runs")
+    parser.add_argument("--batch-size", default="32", help="lm-eval batch size (e.g. 32 or auto)")
     parser.add_argument("--skip-lm-eval", action="store_true")
     parser.add_argument("--skip-am3", action="store_true")
     args = parser.parse_args()
@@ -131,13 +132,14 @@ def main():
     if not args.skip_lm_eval:
         import lm_eval
 
+        bs_arg: Any = int(args.batch_size) if str(args.batch_size).isdigit() else args.batch_size
         res = lm_eval.simple_evaluate(
             model="hf",
             model_args=f"pretrained={args.model_dir},trust_remote_code=True,dtype=float32,add_bos_token=True",
             tasks=["hellaswag", "arc_easy", "arc_challenge", "piqa"],
             num_fewshot=0,
             limit=args.limit,
-            batch_size="auto",
+            batch_size=bs_arg,
         )
         for task in ("hellaswag", "arc_easy", "arc_challenge", "piqa"):
             t_res = res["results"].get(task, {})
@@ -174,8 +176,12 @@ def main():
             am3_summary["note"] = "Official bencharithmark-3.py runs full split; invoked with model path."
         proc = subprocess.run(cmd, capture_output=True, text=True)
         am3_summary["returncode"] = proc.returncode
-        model_tag = str(args.model_dir).replace("/", "_")
+        model_tag = str(args.model_dir).rstrip("/").replace("/", "_")
         res_file = am3_res_dir / f"{model_tag}_arithmark-3_results.json"
+        if not res_file.exists():
+            matches = sorted(am3_res_dir.glob("*_arithmark-3_results.json"), key=lambda p: p.stat().st_mtime)
+            if matches:
+                res_file = matches[-1]
         if res_file.exists():
             parsed = json.loads(res_file.read_text())
             am3_res = parsed.get("results", {}).get("arithmark-3", {})
@@ -184,15 +190,19 @@ def main():
             am3_summary["total"] = am3_res.get("total")
             am3_summary["dataset_sha256"] = parsed.get("dataset", {}).get("sha256")
             if am3_res.get("acc_norm") is not None:
-                am3_pct = float(am3_res["acc_norm"])
+                raw_am3 = float(am3_res["acc_norm"])
+                am3_pct = raw_am3 * 100.0 if raw_am3 <= 1.0 else raw_am3
         am3_summary["stdout_tail"] = proc.stdout[-1500:]
         am3_summary["stderr_tail"] = proc.stderr[-800:]
 
+    def _to_pct(val: Optional[float]) -> Optional[float]:
+        return (float(val) * 100.0) if val is not None else None
+
     # Frozen pre-eval metric choice from SPEC_AUDIT.md:
-    hs_val = (lm_eval_summary.get("hellaswag", {}).get("acc_norm") or 0) * 100.0 if lm_eval_summary else None
-    arce_val = (lm_eval_summary.get("arc_easy", {}).get("acc") or 0) * 100.0 if lm_eval_summary else None
-    arcc_val = (lm_eval_summary.get("arc_challenge", {}).get("acc_norm") or 0) * 100.0 if lm_eval_summary else None
-    piqa_val = (lm_eval_summary.get("piqa", {}).get("acc_norm") or 0) * 100.0 if lm_eval_summary else None
+    hs_val = _to_pct(lm_eval_summary.get("hellaswag", {}).get("acc_norm")) if lm_eval_summary else None
+    arce_val = _to_pct(lm_eval_summary.get("arc_easy", {}).get("acc")) if lm_eval_summary else None
+    arcc_val = _to_pct(lm_eval_summary.get("arc_challenge", {}).get("acc_norm")) if lm_eval_summary else None
+    piqa_val = _to_pct(lm_eval_summary.get("piqa", {}).get("acc_norm")) if lm_eval_summary else None
 
     indices = compute_indices(hs_val, arce_val, arcc_val, piqa_val, am3_pct=am3_pct)
     local_probe = run_local_arith_probe(model, tokenizer, device)
