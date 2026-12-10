@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Dict, Iterable, List, Sequence, Set, Tuple
 
 
 _WS_RE = re.compile(r"\s+")
@@ -27,10 +27,9 @@ def hash_u64(s: str) -> int:
     return int.from_bytes(digest, "little", signed=False)
 
 
-def extract_ngrams_and_short(text: str, n: int = 8) -> Tuple[Set[int], Set[int], Set[str]]:
-    exact_words = normalize_words(text, normalize_numbers=False)
-    norm_words = normalize_words(text, normalize_numbers=True)
-
+def _ngrams_from_words(
+    exact_words: List[str], norm_words: List[str], n: int = 8
+) -> Tuple[Set[int], Set[int], Set[str]]:
     exact_8: Set[int] = set()
     norm_8: Set[int] = set()
     short_items: Set[str] = set()
@@ -44,9 +43,22 @@ def extract_ngrams_and_short(text: str, n: int = 8) -> Tuple[Set[int], Set[int],
 
     if len(norm_words) >= n:
         for i in range(len(norm_words) - n + 1):
-            norm_8.add(hash_u64(" ".join(norm_words[i : i + n])))
+            gram = norm_words[i : i + n]
+            # Skip degenerate numeric-only / mostly-numeric 8-grams (e.g. "num num ... num")
+            # that otherwise cause massive false positives on clean math/tabular corpora.
+            if sum(1 for w in gram if w != "num") < 4:
+                continue
+            norm_8.add(hash_u64(" ".join(gram)))
 
     return exact_8, norm_8, short_items
+
+
+def extract_ngrams_and_short(text: str, n: int = 8) -> Tuple[Set[int], Set[int], Set[str]]:
+    return _ngrams_from_words(
+        normalize_words(text, normalize_numbers=False),
+        normalize_words(text, normalize_numbers=True),
+        n=n,
+    )
 
 
 class Decontaminator:
@@ -69,25 +81,75 @@ class Decontaminator:
         self.eval_sources_loaded.append(f"{source_label}({added})")
         return added
 
+    def _add_context_and_completions(
+        self, items: Iterable[Tuple[str, Sequence[str]]], source_label: str, n: int = 8
+    ) -> int:
+        """Index context once and only boundary-crossing 8-grams for each completion."""
+        added = 0
+        for ctx, completions in items:
+            ctx_e = normalize_words(ctx, normalize_numbers=False)
+            ctx_n = normalize_words(ctx, normalize_numbers=True)
+            e8, n8, sh = _ngrams_from_words(ctx_e, ctx_n, n=n)
+            self.exact_8grams.update(e8)
+            self.norm_8grams.update(n8)
+            self.short_exact.update(sh)
+            added += 1
+
+            tail_e = ctx_e[-(n - 1) :] if n > 1 else []
+            tail_n = ctx_n[-(n - 1) :] if n > 1 else []
+            for comp in completions:
+                comp_e = normalize_words(comp, normalize_numbers=False)
+                comp_n = normalize_words(comp, normalize_numbers=True)
+                if len(ctx_e) + len(comp_e) < n:
+                    full = ctx_e + comp_e
+                    if full:
+                        self.short_exact.add(" ".join(full))
+                else:
+                    ce8, _, _ = _ngrams_from_words(tail_e + comp_e, [], n=n)
+                    self.exact_8grams.update(ce8)
+                if len(ctx_n) + len(comp_n) >= n:
+                    _, cn8, _ = _ngrams_from_words([], tail_n + comp_n, n=n)
+                    self.norm_8grams.update(cn8)
+                added += 1
+        self.eval_sources_loaded.append(f"{source_label}({added})")
+        return added
+
     def load_public_eval_benchmarks(self) -> None:
         from datasets import load_dataset
         from huggingface_hub import hf_hub_download
 
-        # HellaSwag, PIQA, ARC-E, ARC-C across available splits
+        # HellaSwag, PIQA, ARC-E, ARC-C across available splits (indexed per-completion without re-hashing ctx)
         specs = [
-            ("Rowan/hellaswag", None, ["validation", "train"], lambda r: f"{r.get('ctx','')} {' '.join(r.get('endings',[]))}"),
-            ("ybisk/piqa", None, ["validation", "train"], lambda r: f"{r.get('goal','')} {r.get('sol1','')} {r.get('sol2','')}"),
-            ("allenai/ai2_arc", "ARC-Easy", ["test", "validation", "train"], lambda r: f"{r.get('question','')} {' '.join(r.get('choices',{}).get('text',[]))}"),
-            ("allenai/ai2_arc", "ARC-Challenge", ["test", "validation", "train"], lambda r: f"{r.get('question','')} {' '.join(r.get('choices',{}).get('text',[]))}"),
+            (
+                "Rowan/hellaswag",
+                None,
+                ["validation", "train"],
+                lambda ds: ((str(r.get("ctx", "")), r.get("endings", [])) for r in ds),
+            ),
+            (
+                "ybisk/piqa",
+                None,
+                ["validation", "train"],
+                lambda ds: ((str(r.get("goal", "")), [str(r.get("sol1", "")), str(r.get("sol2", ""))]) for r in ds),
+            ),
+            (
+                "allenai/ai2_arc",
+                "ARC-Easy",
+                ["test", "validation", "train"],
+                lambda ds: ((str(r.get("question", "")), r.get("choices", {}).get("text", [])) for r in ds),
+            ),
+            (
+                "allenai/ai2_arc",
+                "ARC-Challenge",
+                ["test", "validation", "train"],
+                lambda ds: ((str(r.get("question", "")), r.get("choices", {}).get("text", [])) for r in ds),
+            ),
         ]
-        for repo, cfg, splits, fmt in specs:
+        for repo, cfg, splits, iter_fn in specs:
             for sp in splits:
                 try:
                     ds = load_dataset(repo, cfg, split=sp)
-                    self.add_eval_texts((fmt(r) for r in ds), f"{repo}/{cfg or ''}:{sp}")
-                    # Also index individual short choices/goals for short-item exact match
-                    if "piqa" in repo:
-                        self.add_eval_texts((str(r.get("goal", "")) for r in ds), f"{repo}:{sp}:goal")
+                    self._add_context_and_completions(iter_fn(ds), f"{repo}/{cfg or ''}:{sp}")
                 except Exception:
                     continue
 

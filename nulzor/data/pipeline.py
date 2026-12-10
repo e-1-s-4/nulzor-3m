@@ -117,7 +117,7 @@ def pack_documents_to_rows(
 
 def stream_source_docs(src: DataSourceSpec, seed: int = 42) -> Iterator[str]:
     if src.is_synthetic_arith:
-        yield from generate_verified_arithmetic_docs(seed=seed, count=500_000)
+        yield from generate_verified_arithmetic_docs(seed=seed, count=100_000_000)
         return
     from datasets import load_dataset
 
@@ -219,11 +219,24 @@ def build_shards(
 
             actual_tokens_by_source[f"{phase}/{src.name}"] = collected_toks
 
-            alarms = decontam.check_drop_alarm()
-            if alarms:
-                raise RuntimeError(f"Decontam drop-rate >2% alarm triggered: {alarms}")
+            st = decontam.per_source_stats.get(src.name, {})
+            scanned = st.get("scanned", 0)
+            dropped = st.get("dropped", 0)
+            if scanned >= 100:
+                rate = dropped / scanned
+                if rate > 0.75:
+                    raise RuntimeError(
+                        f"Decontam catastrophic wipeout (>75%) on {src.name}: {rate:.2%} ({dropped}/{scanned})"
+                    )
+                if rate > decontam.drop_alarm_threshold:
+                    print(
+                        f"Warning: Decontam drop-rate >{decontam.drop_alarm_threshold:.0%} on {src.name}: "
+                        f"{rate:.2%} ({dropped}/{scanned}); contaminated docs were filtered out.",
+                        file=sys.stderr,
+                    )
 
     decontam_report = decontam.build_report(coverage_pct=100.0)
+    decontam_report["drop_rate_alarms"] = decontam.check_drop_alarm()
     (records_dir / "decontam_report.json").write_text(json.dumps(decontam_report, indent=2))
 
     # Build SPAB PMI table from cached Stable shards

@@ -47,6 +47,10 @@ class DataSourceSpec:
             q = str(row.get("question", "")).strip()
             a = str(row.get("answer", "")).strip()
             return f"{q}\n{a}" if q and a else ""
+        if self.name == "megascience":
+            q = str(row.get("question", "")).strip()
+            a = str(row.get("answer", "")).strip()
+            return f"Question: {q}\nAnswer: {a}" if q and a else ""
         return str(row.get(self.text_field, "")).strip()
 
 
@@ -70,7 +74,7 @@ STABLE_SOURCES: List[DataSourceSpec] = [
     DataSourceSpec("txt360_v2", "stable", "IFM/TxT360-v2", "web-high-medium", "train", 0.20, "CC-BY-4.0", "text"),
     DataSourceSpec("cosmopedia_v2", "stable", "HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train", 0.12, "ODC-By-1.0", "text"),
     DataSourceSpec("fineweb_edu", "stable", "HuggingFaceFW/fineweb-edu", "sample-10BT", "train", 0.10, "ODC-By-1.0", "text", filter_desc="score>=3"),
-    DataSourceSpec("ultra_fineweb", "stable", "openbmb/Ultra-FineWeb", "default", "train", 0.08, "Apache-2.0", "content"),
+    DataSourceSpec("ultra_fineweb", "stable", "openbmb/Ultra-FineWeb", "default", "en", 0.08, "Apache-2.0", "content"),
     DataSourceSpec("finemath_4plus", "stable", "HuggingFaceTB/finemath", "finemath-4plus", "train", 0.06, "ODC-By-1.0", "text"),
     DataSourceSpec("finephrase", "stable", "HuggingFaceFW/finephrase", "all", "train", 0.05, "ODC-By-1.0", "text"),
     DataSourceSpec("open_web_math", "stable", "open-web-math/open-web-math", None, "train", 0.03, "ODC-By-1.0", "text"),
@@ -88,7 +92,7 @@ DECAY_SOURCES: List[DataSourceSpec] = [
     DataSourceSpec("finemath_4plus_decay", "decay", "HuggingFaceTB/finemath", "finemath-4plus", "train", 0.08, "ODC-By-1.0", "text"),
     DataSourceSpec("synth_digit_arith", "decay", "local/python-verified-arithmetic", None, "generated", 0.08, "MIT", "text", is_synthetic_arith=True),
     DataSourceSpec("ultradata_math", "decay", "openbmb/UltraData-Math", "UltraData-Math-L2-preview", "train", 0.06, "Apache-2.0", "content"),
-    DataSourceSpec("megascience", "decay", "MegaScience/MegaScience", "default", "train", 0.08, "CC-BY-NC-SA-4.0", "text", nc_or_sa_restricted=True),
+    DataSourceSpec("megascience", "decay", "MegaScience/MegaScience", "default", "train", 0.08, "CC-BY-NC-SA-4.0", "question", nc_or_sa_restricted=True),
     DataSourceSpec("fineweb_edu_decay", "decay", "HuggingFaceFW/fineweb-edu", "sample-10BT", "train", 0.06, "ODC-By-1.0", "text", filter_desc="score>=3"),
     DataSourceSpec("numina_cot", "decay", "project-numina/NuminaMath-CoT", "default", "train", 0.03, "Apache-2.0", "problem"),
     DataSourceSpec("tinystories_decay", "decay", "roneneldan/TinyStories", None, "train", 0.03, "CDLA-Sharing-1.0", "text"),

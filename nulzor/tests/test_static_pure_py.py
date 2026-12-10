@@ -57,6 +57,16 @@ class NulzorStaticTests(unittest.TestCase):
         self.assertFalse(any(s.nc_or_sa_restricted for s in clean_decay))
         self.assertAlmostEqual(sum(s.weight for s in clean_decay), 1.0, places=6)
 
+    def test_data_source_splits_and_extractors(self):
+        stable = {s.name: s for s in get_phase_sources("stable", "full")}
+        decay = {s.name: s for s in get_phase_sources("decay", "full")}
+        self.assertEqual(stable["ultra_fineweb"].split, "en")
+        self.assertEqual(stable["ultra_fineweb"].extract_text({"content": "hello world"}), "hello world")
+        self.assertEqual(
+            decay["megascience"].extract_text({"question": "Why?", "answer": "Because."}),
+            "Question: Why?\nAnswer: Because.",
+        )
+
     def test_decontam_positive_control_and_short(self):
         dec = Decontaminator()
         self.assertTrue(dec.run_positive_control())
@@ -64,6 +74,9 @@ class NulzorStaticTests(unittest.TestCase):
         self.assertEqual(len(e8), 0)
         self.assertIn("12 34", sh)
         self.assertFalse(dec.check_doc("test", "12 + 34 =", is_synthetic_arith=True))
+        # Degenerate all-numeric 8-grams must not pollute norm_8grams
+        dec.add_eval_texts(["1 2 3 4 5 6 7 8 9 10"], "numeric_seq")
+        self.assertTrue(dec.check_doc("math", "11 22 33 44 55 66 77 88 99 100"))
 
     def test_secret_scan_clean(self):
         self.assertEqual(secret_scan(ROOT), [])
